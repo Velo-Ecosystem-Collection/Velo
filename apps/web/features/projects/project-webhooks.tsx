@@ -2,6 +2,7 @@
 
 import { shortenAddress } from "@/core/wallet/format";
 import { useWallet } from "@/core/wallet/wallet-provider";
+import { WebhookVerificationIntegrationPromptCard } from "@/features/docs/webhook-verification-integration-prompt-card";
 import { api } from "@repo/backend/convex/_generated/api";
 import { Badge } from "@repo/ui/components/ui-customs/badge";
 import { Alert, AlertDescription, AlertTitle } from "@repo/ui/components/ui/alert";
@@ -495,6 +496,8 @@ export function ProjectWebhooks({
           <Link href="/dashboard">Dashboard</Link>
         </Button>
       </div>
+
+      <WebhookVerificationIntegrationPromptCard />
 
       {!wallet.address ? (
         <Alert>

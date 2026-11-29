@@ -4,6 +4,7 @@ import { env } from "@/core/config/env";
 import { stellarConfig } from "@/core/config/stellar";
 import { shortenAddress } from "@/core/wallet/format";
 import { useWallet } from "@/core/wallet/wallet-provider";
+import { PaymentIntentsIntegrationPromptCard } from "@/features/docs/payment-intents-integration-prompt-card";
 import { api } from "@repo/backend/convex/_generated/api";
 import { CopyButton } from "@repo/ui/components/common/copy-button";
 import { Badge } from "@repo/ui/components/ui-customs/badge";
@@ -541,6 +542,8 @@ export function ProjectPayments({ projectId }: ProjectPaymentsProps) {
           </DialogContent>
         </Dialog>
       </div>
+
+      <PaymentIntentsIntegrationPromptCard />
 
       {legacyPdaxDefault ? (
         <Alert variant="destructive">

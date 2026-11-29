@@ -20,7 +20,17 @@ const geistMono = localFont({
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://velo.local"),
-  icons: { icon: { url: "/velo-favicon.png", type: "image/png", sizes: "184x174" } },
+  icons: {
+    icon: [
+      { url: "/velo-favicon.png", type: "image/png", sizes: "184x174" },
+      {
+        url: "/velo-favicon-light.png",
+        type: "image/png",
+        sizes: "184x174",
+        media: "(prefers-color-scheme: dark)",
+      },
+    ],
+  },
   title: "Velo",
   description: "Verified developer infrastructure for Stellar apps",
   keywords: ["stellar", "soroban", "developer tools", "verification", "debugging"],

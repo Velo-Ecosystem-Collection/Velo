@@ -25,6 +25,7 @@ import { Spinner } from "@repo/ui/components/ui/spinner";
 import { useMutation, useQuery } from "convex/react";
 import {
   AlertCircleIcon,
+  ArrowLeftRightIcon,
   ClockIcon,
   CreditCardIcon,
   ShieldCheckIcon,
@@ -33,7 +34,7 @@ import {
   WifiOffIcon,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { Id } from "@repo/backend/convex/_generated/dataModel";
 
@@ -44,10 +45,10 @@ type CheckoutClientProps = {
   paymentIntentId: string;
 };
 
-type PaymentStep = "connect" | "review" | "submitting" | "submitted";
+type PaymentStep = "review" | "submitting" | "submitted";
 
 function isTerminalSubmissionFailure(message: string) {
-  return /rejected|tx_|op_|malformed|underfunded|no_trust|line_full|too_late|too_early|bad_seq/i.test(
+  return /tx_|op_|malformed|underfunded|no_trust|line_full|too_late|too_early|bad_seq/i.test(
     message,
   );
 }
@@ -78,9 +79,10 @@ function useTimeRemaining(expiresAt: number | undefined) {
 export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
   const router = useRouter();
   const wallet = useWallet();
-  const [step, setStep] = useState<PaymentStep>("connect");
+  const [step, setStep] = useState<PaymentStep>("review");
   const [error, setError] = useState<string | null>(null);
   const [isOffline, setIsOffline] = useState(false);
+  const checkoutActionInProgress = useRef(false);
 
   const intentId = paymentIntentId as Id<"paymentIntents">;
   const intent = useQuery(api.payment_intents.queries.getPaymentIntent, {
@@ -90,6 +92,14 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
   const updateStatus = useMutation(api.payment_intents.mutations.updateStatus);
   const reportSubmitted = useMutation(api.transactions.mutation.reportSubmitted);
   const timer = useTimeRemaining(intent?.expiresAt);
+  const canSelectWallet =
+    step === "review" &&
+    intent?.status === "created" &&
+    intent.anchor !== "pdax" &&
+    Boolean(intent.receiverAddress) &&
+    !timer?.expired;
+  const isWalletConnected = wallet.status === "connected" && Boolean(wallet.address);
+  const canPay = canSelectWallet && isWalletConnected;
 
   useEffect(() => {
     emitCheckoutBenchmarkMarker(
@@ -157,19 +167,12 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
 
   // Auto-reconnect from stored platform session (stale = previous session in localStorage)
   useEffect(() => {
-    if (wallet.status === "stale") {
+    if (canSelectWallet && wallet.status === "stale" && !checkoutActionInProgress.current) {
       wallet.connect().catch(() => {
         // silent — user can manually connect if auto-reconnect fails
       });
     }
-  }, [wallet.status, wallet.connect]);
-
-  // Auto-advance step when wallet connects
-  useEffect(() => {
-    if (wallet.status === "connected" && step === "connect") {
-      setStep("review");
-    }
-  }, [wallet.status, step]);
+  }, [canSelectWallet, wallet.status, wallet.connect]);
 
   // Check if already paid/cancelled/failed to redirect to proper landing screen
   useEffect(() => {
@@ -183,30 +186,49 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
     }
   }, [intent, paymentIntentId, router]);
 
-  const handlePay = useCallback(async () => {
-    if (!intent || !wallet.address) return;
-    if (intent.anchor === "pdax") {
-      setError("This legacy PDAX checkout is unavailable. Request a new in-house checkout.");
+  async function handleSelectWallet() {
+    if (
+      !canSelectWallet ||
+      !intent ||
+      Date.now() >= intent.expiresAt ||
+      checkoutActionInProgress.current
+    )
       return;
-    }
 
+    checkoutActionInProgress.current = true;
+    setError(null);
+    try {
+      await wallet.connect();
+    } finally {
+      checkoutActionInProgress.current = false;
+    }
+  }
+
+  async function handlePay() {
+    const payerAddress = wallet.address;
+    if (
+      !canPay ||
+      !intent?.receiverAddress ||
+      !payerAddress ||
+      Date.now() >= intent.expiresAt ||
+      checkoutActionInProgress.current
+    )
+      return;
+
+    checkoutActionInProgress.current = true;
     setError(null);
     setStep("submitting");
-    let markedPending = false;
     let txHash = "";
     let startedSigningAt = 0;
     let signedAt = 0;
     let submittedAt = 0;
 
     try {
-      if (!intent.receiverAddress || intent.status !== "created") {
-        throw new Error("Payment route is not ready yet.");
-      }
       startedSigningAt = Date.now();
 
       // 1. Build the payment transaction and fail early before changing intent state.
       const unsignedXdr = await buildCheckoutPaymentTransaction({
-        payerAddress: wallet.address,
+        payerAddress,
         receiverAddress: intent.receiverAddress,
         amount: intent.amount,
         asset: intent.asset,
@@ -235,16 +257,18 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
           await reportSubmitted({
             hash: txHash,
             paymentIntentId: intentId,
-            payerAddress: wallet.address,
+            payerAddress,
             stageTimestamps: {
               startedSigning: startedSigningAt,
               signed: signedAt,
               submitted: submittedAt,
             },
           });
-          markedPending = true;
         } catch (err) {
           console.error("Failed to report transaction submission:", err);
+          setError(
+            "Checkout could not record the transaction. Contact the merchant before paying again.",
+          );
         }
         setStep("submitted");
       } else {
@@ -257,36 +281,33 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
     } catch (err) {
       const message = err instanceof Error ? err.message : "Payment failed";
 
-      // If user rejected the signing, go back to review step
-      if (/reject|denied|cancel/i.test(message)) {
+      if (!txHash) {
         setStep("review");
-        setError("Transaction signing was rejected.");
-        return;
-      }
-
-      setError(message);
-      setStep("review");
-
-      if (!txHash || markedPending) {
+        setError(
+          /reject|denied|cancel/i.test(message) ? "Transaction signing was rejected." : message,
+        );
         return;
       }
 
       if (!isTerminalSubmissionFailure(message)) {
         // For non-terminal failures, report as submitted/pending so watcher can verify it on-chain
+        setStep("submitted");
         try {
           await reportSubmitted({
             hash: txHash,
             paymentIntentId: intentId,
-            payerAddress: wallet.address,
+            payerAddress,
             stageTimestamps: {
               startedSigning: startedSigningAt,
               signed: signedAt,
               submitted: submittedAt,
             },
           });
-          setStep("submitted");
         } catch (reportErr) {
           console.error("Failed to report non-terminal submission:", reportErr);
+          setError(
+            "Checkout could not record the transaction. Contact the merchant before paying again.",
+          );
         }
         return;
       }
@@ -299,10 +320,13 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
         });
         router.push(`/pay/${paymentIntentId}/failed`);
       } catch {
-        // ignore status update failures
+        setError(message);
+        setStep("review");
       }
+    } finally {
+      checkoutActionInProgress.current = false;
     }
-  }, [intent, wallet, intentId, updateStatus, reportSubmitted, paymentIntentId, router]);
+  }
 
   const handleCancelClick = useCallback(async () => {
     try {
@@ -395,19 +419,26 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
     );
   }
 
-  if (intent.status === "pending") {
+  if (intent.status === "pending" || (intent.status === "created" && step === "submitted")) {
+    const reportError = intent.status === "created" ? error : null;
     return (
       <CheckoutShell>
         <Card className="w-full max-w-md animate-in border border-white/10 bg-card/85 shadow-2xl backdrop-blur-lg duration-300 zoom-in-95 fade-in">
           <CardHeader className="border-b border-border/50 pb-4 text-center">
             <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full border border-primary/20 bg-primary/10">
-              <Spinner className="h-6 w-6 text-primary" />
+              {reportError ? (
+                <AlertCircleIcon className="h-6 w-6 text-destructive" />
+              ) : (
+                <Spinner className="h-6 w-6 text-primary" />
+              )}
             </div>
             <CardTitle className="bg-gradient-to-r from-foreground to-foreground/80 bg-clip-text text-xl font-bold">
-              Payment Processing
+              {reportError ? "Payment status unavailable" : "Payment Processing"}
             </CardTitle>
             <CardDescription className="mt-1 text-sm text-muted-foreground">
-              We are verifying your transaction on the Stellar network.
+              {reportError
+                ? "Your transaction may have reached Stellar."
+                : "We are verifying your transaction on the Stellar network."}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6 pt-6">
@@ -439,30 +470,33 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
                 </div>
               )}
             </div>
-            <p className="text-center text-xs leading-relaxed text-muted-foreground">
-              Please do not close this window or navigate away. This page will update automatically
-              once confirmed.
-            </p>
+            {reportError ? (
+              <Alert variant="destructive">
+                <AlertCircleIcon className="h-4 w-4" />
+                <AlertDescription>{reportError}</AlertDescription>
+              </Alert>
+            ) : (
+              <p className="text-center text-xs leading-relaxed text-muted-foreground">
+                Please do not close this window or navigate away. This page will update
+                automatically once confirmed.
+              </p>
+            )}
           </CardContent>
-          <CardFooter className="justify-center border-t border-border/50 pt-4">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-              <ShieldCheckIcon className="h-3.5 w-3.5 animate-pulse text-green-500" />
-              <span>Verifying transaction status...</span>
-            </div>
-          </CardFooter>
+          {!reportError && (
+            <CardFooter className="justify-center border-t border-border/50 pt-4">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                <ShieldCheckIcon className="h-3.5 w-3.5 animate-pulse text-green-500" />
+                <span>Verifying transaction status...</span>
+              </div>
+            </CardFooter>
+          )}
         </Card>
       </CheckoutShell>
     );
   }
 
   const isSubmitting = step === "submitting";
-  const canPay =
-    step === "review" &&
-    wallet.status === "connected" &&
-    !isSubmitting &&
-    !timer?.expired &&
-    intent.anchor !== "pdax" &&
-    Boolean(intent.receiverAddress);
+  const walletError = wallet.status === "error" ? wallet.error : null;
   const assetLabel = formatAsset(intent.asset);
 
   return (
@@ -534,19 +568,35 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
             {wallet.address && (
               <div className="flex items-center justify-between text-xs sm:text-sm">
                 <span className="font-medium text-muted-foreground">Your Wallet</span>
-                <span className="rounded bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-foreground">
-                  {wallet.address.slice(0, 6)}...{wallet.address.slice(-6)}
-                </span>
+                <div className="flex flex-wrap items-center justify-end gap-x-2">
+                  <span className="rounded bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-foreground">
+                    {wallet.address.slice(0, 6)}...{wallet.address.slice(-6)}
+                  </span>
+                  {isWalletConnected && intent.status === "created" && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={handleSelectWallet}
+                      disabled={!canSelectWallet}
+                    >
+                      <ArrowLeftRightIcon aria-hidden="true" />
+                      Change wallet
+                    </Button>
+                  )}
+                </div>
               </div>
             )}
           </div>
 
           {/* Error display */}
-          {error && (
+          {(error || walletError) && (
             <Alert variant="destructive" className="border-destructive/30 bg-destructive/10">
               <AlertCircleIcon className="h-4 w-4" />
-              <AlertTitle className="font-bold">Payment Error</AlertTitle>
-              <AlertDescription className="text-xs">{error}</AlertDescription>
+              <AlertTitle className="font-bold">
+                {error ? "Payment Error" : "Wallet Error"}
+              </AlertTitle>
+              <AlertDescription className="text-xs">{error ?? walletError}</AlertDescription>
             </Alert>
           )}
 
@@ -562,12 +612,13 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
           )}
 
           {/* Wallet connection / Pay button */}
-          {wallet.status !== "connected" ? (
+          {!isWalletConnected && !isSubmitting ? (
             <Button
               id="checkout-connect-wallet"
               className="h-12 w-full cursor-pointer rounded-xl bg-primary text-base font-bold text-primary-foreground shadow-lg transition-all duration-200 hover:bg-primary/90 hover:shadow-xl"
-              onClick={wallet.connect}
+              onClick={handleSelectWallet}
               disabled={
+                !canSelectWallet ||
                 wallet.status === "connecting" ||
                 wallet.status === "initializing" ||
                 wallet.status === "stale"

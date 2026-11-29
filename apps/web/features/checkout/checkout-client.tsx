@@ -267,31 +267,26 @@ export function CheckoutClient({ paymentIntentId }: CheckoutClientProps) {
       setError(message);
       setStep("review");
 
-      if (markedPending) {
+      if (!txHash || markedPending) {
         return;
       }
 
       if (!isTerminalSubmissionFailure(message)) {
         // For non-terminal failures, report as submitted/pending so watcher can verify it on-chain
-        if (txHash) {
-          try {
-            await reportSubmitted({
-              hash: txHash,
-              paymentIntentId: intentId,
-              payerAddress: wallet.address,
-              stageTimestamps: {
-                startedSigning: startedSigningAt,
-                signed: signedAt,
-                submitted: submittedAt,
-              },
-            });
-            markedPending = true;
-            setStep("submitted");
-          } catch (reportErr) {
-            console.error("Failed to report non-terminal submission:", reportErr);
-          }
-        } else {
+        try {
+          await reportSubmitted({
+            hash: txHash,
+            paymentIntentId: intentId,
+            payerAddress: wallet.address,
+            stageTimestamps: {
+              startedSigning: startedSigningAt,
+              signed: signedAt,
+              submitted: submittedAt,
+            },
+          });
           setStep("submitted");
+        } catch (reportErr) {
+          console.error("Failed to report non-terminal submission:", reportErr);
         }
         return;
       }

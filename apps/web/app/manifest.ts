@@ -18,8 +18,8 @@ export default function manifest(): MetadataRoute.Manifest {
         purpose: "any",
       },
       {
-        src: "/iconv2.png",
-        sizes: "512x512",
+        src: "/velo-logo-dark.png",
+        sizes: "612x190",
         type: "image/png",
         purpose: "any",
       },

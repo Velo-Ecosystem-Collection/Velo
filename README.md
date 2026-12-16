@@ -1,11 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/iconv2.png" />
-  <img src="apps/web/public/iconv2-light.png" alt="Velo dotted arrow logo" width="160" />
+  <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/velo-logo-dark.png" />
+  <img src="apps/web/public/velo-logo-light.png" alt="Velo logo" width="160" />
 </picture>
-
-# Velo
 
 ### Application operations for Stellar
 

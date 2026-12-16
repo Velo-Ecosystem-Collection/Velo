@@ -1,6 +1,7 @@
 "use client";
 
 import { useWallet } from "@/core/wallet/wallet-provider";
+import { GasIntegrationPromptCard } from "@/features/docs/gas-integration-prompt-card";
 import { api } from "@repo/backend/convex/_generated/api";
 import { Badge } from "@repo/ui/components/ui-customs/badge";
 import {
@@ -339,6 +340,8 @@ function ProjectGasContent({ projectId }: ProjectGasProps) {
           ) : null}
         </div>
       </header>
+
+      <GasIntegrationPromptCard />
 
       <Tabs defaultValue="overview" className="min-w-0 gap-5">
         <TabsList

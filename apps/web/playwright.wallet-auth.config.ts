@@ -6,7 +6,7 @@ const noir = process.env.VELO_WALLET_AUTH_E2E_FIXTURES === "noir";
 
 export default defineConfig({
   testDir: "./e2e",
-  testMatch: noir ? "wallet-auth-noir.spec.ts" : "wallet-auth.spec.ts",
+  testMatch: noir ? ["wallet-auth-noir.spec.ts", "checkout-wallet.spec.ts"] : "wallet-auth.spec.ts",
   fullyParallel: true,
   use: { baseURL: "http://127.0.0.1:3107", trace: "retain-on-failure" },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],

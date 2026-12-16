@@ -5,7 +5,7 @@
   <img src="apps/web/public/velo-logo-light.png" alt="Velo logo" width="160" />
 </picture>
 
-### Application operations for Stellar
+### Application operations layer for Stellar
 
 **Build on Stellar. Operate with Velo.**
 

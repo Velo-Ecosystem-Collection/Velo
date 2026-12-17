@@ -6,7 +6,7 @@ import { expect, test } from "vitest";
 
 import type { Id } from "../../_generated/dataModel";
 
-import { internal } from "../../_generated/api";
+import { api, internal } from "../../_generated/api";
 import schema from "../../schema";
 
 const modules = import.meta.glob("../../**/*.ts");
@@ -289,4 +289,158 @@ test("a recreated Registry link requires removal of its previous tracker first",
       projectContractId: newLinkId,
     }),
   ).rejects.toThrow("Untrack the previous project contract before tracking this link");
+});
+
+test("owners and editors can untrack without deleting the official Registry link", async () => {
+  const t = convexTest(schema, modules);
+  const projectId = await createProject(t, "contractops-stop-roles");
+  const projectContractId = await createProjectContract(t, projectId);
+  const editorAddress = Keypair.random().publicKey();
+  const trackerId = await t.run(async (ctx) => {
+    await ctx.db.insert("projectMemberships", {
+      projectId,
+      walletAddress: editorAddress,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    return await ctx.db.insert("contractOpsTrackers", {
+      projectId,
+      projectContractId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+
+  await asWallet(t, editorAddress).mutation(api.contract_ops.mutation.stopTracking, {
+    projectId,
+    trackerId,
+  });
+
+  expect(await t.run(async (ctx) => await ctx.db.get(trackerId))).toBeNull();
+  expect(await t.run(async (ctx) => await ctx.db.get(projectContractId))).not.toBeNull();
+});
+
+test("repeated and concurrent untracking is safe and a stale retry preserves a new tracker", async () => {
+  const t = convexTest(schema, modules);
+  const projectId = await createProject(t, "contractops-stop-idempotent");
+  const projectContractId = await createProjectContract(t, projectId);
+  const owner = asWallet(t, OWNER);
+  const oldTrackerId = await t.run(
+    async (ctx) =>
+      await ctx.db.insert("contractOpsTrackers", {
+        projectId,
+        projectContractId,
+        contractId: CONTRACT_ID,
+        network: "testnet",
+        createdAt: NOW,
+        updatedAt: NOW,
+      }),
+  );
+  const args = { projectId, trackerId: oldTrackerId };
+
+  await Promise.all(
+    Array.from({ length: 5 }, () => owner.mutation(api.contract_ops.mutation.stopTracking, args)),
+  );
+  await owner.mutation(api.contract_ops.mutation.stopTracking, args);
+
+  const replacementTrackerId = await owner.mutation(internal.contract_ops.mutation.startTracking, {
+    projectId,
+    projectContractId,
+  });
+  await owner.mutation(api.contract_ops.mutation.stopTracking, args);
+
+  expect(replacementTrackerId).not.toBe(oldTrackerId);
+  expect(await t.run(async (ctx) => await ctx.db.get(replacementTrackerId))).not.toBeNull();
+});
+
+test("untracking permits cleanup after the official link is removed and recreated", async () => {
+  const t = convexTest(schema, modules);
+  const projectId = await createProject(t, "contractops-stop-recreated-link");
+  const oldProjectContractId = await createProjectContract(t, projectId);
+  const newProjectContractId = await createProjectContract(t, projectId);
+  const trackerId = await t.run(async (ctx) => {
+    await ctx.db.delete("projectContracts", oldProjectContractId);
+    return await ctx.db.insert("contractOpsTrackers", {
+      projectId,
+      projectContractId: oldProjectContractId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+  const owner = asWallet(t, OWNER);
+
+  await owner.mutation(api.contract_ops.mutation.stopTracking, { projectId, trackerId });
+  const newTrackerId = await owner.mutation(internal.contract_ops.mutation.startTracking, {
+    projectId,
+    projectContractId: newProjectContractId,
+  });
+
+  expect(await t.run(async (ctx) => await ctx.db.get(newTrackerId))).not.toBeNull();
+});
+
+test("untracking rejects unauthorized, retired, foreign, and invalid tracker requests", async () => {
+  const t = convexTest(schema, modules);
+  const projectId = await createProject(t, "contractops-stop-boundaries");
+  const foreignProjectId = await createProject(t, "contractops-stop-foreign");
+  const projectContractId = await createProjectContract(t, projectId);
+  const foreignProjectContractId = await createProjectContract(t, foreignProjectId);
+  const trackerId = await t.run(async (ctx) => {
+    await ctx.db.insert("projectMemberships", {
+      projectId,
+      walletAddress: Keypair.random().publicKey(),
+      role: "viewer",
+      addedBy: OWNER,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    return await ctx.db.insert("contractOpsTrackers", {
+      projectId,
+      projectContractId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+  const args = { projectId, trackerId };
+
+  await expect(t.mutation(api.contract_ops.mutation.stopTracking, args)).rejects.toThrow(
+    "Not authenticated",
+  );
+  await expect(
+    asWallet(t, Keypair.random().publicKey()).mutation(
+      api.contract_ops.mutation.stopTracking,
+      args,
+    ),
+  ).rejects.toThrow("Unauthorized");
+  await expect(
+    asWallet(t, OWNER).mutation(api.contract_ops.mutation.stopTracking, {
+      projectId,
+      trackerId: foreignProjectContractId as unknown as Id<"contractOpsTrackers">,
+    }),
+  ).rejects.toThrow();
+  await expect(
+    asWallet(t, OWNER).mutation(api.contract_ops.mutation.stopTracking, {
+      ...args,
+      trackerId: "invalid" as Id<"contractOpsTrackers">,
+    }),
+  ).rejects.toThrow();
+  await expect(
+    asWallet(t, OWNER).mutation(api.contract_ops.mutation.stopTracking, {
+      projectId: foreignProjectId,
+      trackerId,
+    }),
+  ).rejects.toThrow("Tracker unavailable");
+
+  await t.run(async (ctx) => await ctx.db.patch(projectId, { retiredAt: NOW }));
+  await expect(
+    asWallet(t, OWNER).mutation(api.contract_ops.mutation.stopTracking, args),
+  ).rejects.toThrow("Project is retired");
+  expect(await t.run(async (ctx) => await ctx.db.get(trackerId))).not.toBeNull();
 });

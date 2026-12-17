@@ -1,7 +1,7 @@
 import { assertValidContractId } from "@repo/stellar/validation";
 import { v } from "convex/values";
 
-import { internalMutation } from "../_generated/server";
+import { internalMutation, mutation } from "../_generated/server";
 import { requireProjectRole } from "../playground_projects/helpers";
 
 export const startTracking = internalMutation({
@@ -50,5 +50,23 @@ export const startTracking = internalMutation({
       createdAt: now,
       updatedAt: now,
     });
+  },
+});
+
+export const stopTracking = mutation({
+  args: {
+    projectId: v.id("projects"),
+    trackerId: v.id("contractOpsTrackers"),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await requireProjectRole(ctx, args.projectId, "editor");
+
+    const tracker = await ctx.db.get(args.trackerId);
+    if (!tracker) return null;
+    if (tracker.projectId !== args.projectId) throw new Error("Tracker unavailable");
+
+    await ctx.db.delete(tracker._id);
+    return null;
   },
 });

@@ -1,14 +1,14 @@
 import { defineTable } from "convex/server";
 import { v } from "convex/values";
 
-const contractOpsObservation = v.object({
+export const contractOpsObservationValidator = v.object({
   liveUntilLedgerSeq: v.number(),
   observedLedger: v.number(),
   observedAt: v.number(),
   wasmHash: v.string(),
 });
 
-const contractOpsAttemptOutcome = v.union(
+export const contractOpsAttemptOutcomeValidator = v.union(
   v.literal("success"),
   v.literal("instance_only"),
   v.literal("code_only"),
@@ -23,12 +23,12 @@ const contractOpsTracker = defineTable({
   network: v.literal("testnet"),
   latestAttempt: v.optional(
     v.object({
-      outcome: contractOpsAttemptOutcome,
+      outcome: contractOpsAttemptOutcomeValidator,
       attemptedAt: v.number(),
     }),
   ),
-  lastGoodInstance: v.optional(contractOpsObservation),
-  lastGoodCode: v.optional(contractOpsObservation),
+  lastGoodInstance: v.optional(contractOpsObservationValidator),
+  lastGoodCode: v.optional(contractOpsObservationValidator),
   createdAt: v.number(),
   updatedAt: v.number(),
 }).index("by_project_id_and_contract_id", ["projectId", "contractId"]);

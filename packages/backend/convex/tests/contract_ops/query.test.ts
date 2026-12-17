@@ -1,0 +1,243 @@
+/// <reference types="vite/client" />
+
+import { Keypair } from "@repo/stellar";
+import { convexTest } from "convex-test";
+import { expect, test } from "vitest";
+
+import type { Id } from "../../_generated/dataModel";
+
+import { api } from "../../_generated/api";
+import schema from "../../schema";
+
+const modules = import.meta.glob("../../**/*.ts");
+const NOW = 1_797_494_400_000;
+const OWNER = "GCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVYOJR";
+const CONTRACT_ID = "CC7RENKPGXGF6MMEMGJ4YWUBOBGQYOCGG33PNSONQF56UMMAQ22TWH6R";
+
+function asWallet(t: ReturnType<typeof convexTest>, address: string) {
+  return t.withIdentity({
+    subject: address,
+    issuer: "http://localhost:3000",
+    tokenIdentifier: `http://localhost:3000|${address}`,
+  });
+}
+
+async function createProject(
+  t: ReturnType<typeof convexTest>,
+  slug: string,
+  ownerAddress = OWNER,
+): Promise<Id<"projects">> {
+  return await t.run(async (ctx) => {
+    return await ctx.db.insert("projects", {
+      name: slug,
+      slug,
+      description: "ContractOps query test project",
+      metadataJson: "{}",
+      metadataHash: "0".repeat(64),
+      ownerAddress,
+      status: "draft",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+}
+
+async function createTracker(
+  t: ReturnType<typeof convexTest>,
+  projectId: Id<"projects">,
+  contractId: string,
+  observed = false,
+) {
+  return await t.run(async (ctx) => {
+    const projectContractId = await ctx.db.insert("projectContracts", {
+      projectId,
+      ownerAddress: OWNER,
+      registryProjectId: 1,
+      contractId,
+      status: "active",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const trackerId = await ctx.db.insert("contractOpsTrackers", {
+      projectId,
+      projectContractId,
+      contractId,
+      network: "testnet",
+      ...(observed
+        ? {
+            latestAttempt: { outcome: "unavailable" as const, attemptedAt: NOW + 1 },
+            lastGoodInstance: {
+              liveUntilLedgerSeq: 120,
+              observedLedger: 100,
+              observedAt: NOW,
+              wasmHash: "a".repeat(64),
+            },
+          }
+        : {}),
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    return { trackerId, projectContractId };
+  });
+}
+
+test("owners, editors, and viewers can read only their project's tracker projection", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const editorAddress = Keypair.random().publicKey();
+  const viewerAddress = Keypair.random().publicKey();
+  const projectId = await createProject(t, "contractops-query-roles");
+  const editor = asWallet(t, editorAddress);
+  const viewer = asWallet(t, viewerAddress);
+  const { trackerId, projectContractId } = await createTracker(t, projectId, CONTRACT_ID, true);
+
+  await t.run(async (ctx) => {
+    await ctx.db.insert("projectMemberships", {
+      projectId,
+      walletAddress: editorAddress,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await ctx.db.insert("projectMemberships", {
+      projectId,
+      walletAddress: viewerAddress,
+      role: "viewer",
+      addedBy: OWNER,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+
+  const paginationOpts = { numItems: 10, cursor: null };
+  const results = await Promise.all(
+    [owner, editor, viewer].map((wallet) =>
+      wallet.query(api.contract_ops.query.listByProject, { projectId, paginationOpts }),
+    ),
+  );
+  for (const result of results) {
+    expect(result.page).toEqual([
+      {
+        trackerId,
+        projectContractId,
+        contractId: CONTRACT_ID,
+        network: "testnet",
+        latestAttempt: { outcome: "unavailable", attemptedAt: NOW + 1 },
+        lastGoodInstance: {
+          liveUntilLedgerSeq: 120,
+          observedLedger: 100,
+          observedAt: NOW,
+          wasmHash: "a".repeat(64),
+        },
+        lastGoodCode: undefined,
+      },
+    ]);
+    expect(result.page[0]).not.toHaveProperty("projectId");
+    expect(result.page[0]).not.toHaveProperty("createdAt");
+  }
+
+  const outsider = asWallet(t, Keypair.random().publicKey());
+  await expect(
+    outsider.query(api.contract_ops.query.listByProject, { projectId, paginationOpts }),
+  ).rejects.toThrow("Project unavailable");
+  await expect(
+    t.query(api.contract_ops.query.listByProject, { projectId, paginationOpts }),
+  ).rejects.toThrow("Project unavailable");
+});
+
+test("pagination is bounded and traverses more than one page without duplicates", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const projectId = await createProject(t, "contractops-query-pages");
+
+  await t.run(async (ctx) => {
+    for (let index = 0; index < 105; index += 1) {
+      const contractId = `contract-${String(index).padStart(3, "0")}`;
+      const projectContractId = await ctx.db.insert("projectContracts", {
+        projectId,
+        ownerAddress: OWNER,
+        registryProjectId: 1,
+        contractId,
+        status: "active",
+        createdAt: NOW + index,
+        updatedAt: NOW + index,
+      });
+      await ctx.db.insert("contractOpsTrackers", {
+        projectId,
+        projectContractId,
+        contractId,
+        network: "testnet",
+        createdAt: NOW + index,
+        updatedAt: NOW + index,
+      });
+    }
+  });
+
+  const pageOne = await owner.query(api.contract_ops.query.listByProject, {
+    projectId,
+    paginationOpts: { numItems: 100, cursor: null },
+  });
+  expect(pageOne.page).toHaveLength(100);
+  expect(pageOne.isDone).toBe(false);
+
+  const pageTwo = await owner.query(api.contract_ops.query.listByProject, {
+    projectId,
+    paginationOpts: { numItems: 100, cursor: pageOne.continueCursor },
+  });
+  expect(pageTwo.page).toHaveLength(5);
+  expect(pageTwo.isDone).toBe(true);
+  expect([...pageOne.page, ...pageTwo.page].map(({ contractId }) => contractId)).toEqual(
+    Array.from({ length: 105 }, (_, index) => `contract-${String(index).padStart(3, "0")}`),
+  );
+});
+
+test("missing, retired, and other project scopes are unavailable", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const projectId = await createProject(t, "contractops-query-retired");
+  const otherProjectId = await createProject(
+    t,
+    "contractops-query-other",
+    Keypair.random().publicKey(),
+  );
+  const deletedProjectId = await createProject(t, "contractops-query-deleted");
+  const paginationOpts = { numItems: 10, cursor: null };
+
+  await createTracker(t, otherProjectId, CONTRACT_ID);
+  await t.run(async (ctx) => {
+    await ctx.db.patch(projectId, { retiredAt: NOW });
+    await ctx.db.delete("projects", deletedProjectId);
+  });
+
+  await expect(
+    owner.query(api.contract_ops.query.listByProject, { projectId, paginationOpts }),
+  ).rejects.toThrow("Project unavailable");
+  await expect(
+    owner.query(api.contract_ops.query.listByProject, {
+      projectId: otherProjectId,
+      paginationOpts,
+    }),
+  ).rejects.toThrow("Project unavailable");
+  await expect(
+    owner.query(api.contract_ops.query.listByProject, {
+      projectId: deletedProjectId,
+      paginationOpts,
+    }),
+  ).rejects.toThrow("Project unavailable");
+});
+
+test("page sizes outside the bounded integer range are rejected", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const projectId = await createProject(t, "contractops-query-invalid-page");
+
+  for (const numItems of [0, 1.5, 101]) {
+    await expect(
+      owner.query(api.contract_ops.query.listByProject, {
+        projectId,
+        paginationOpts: { numItems, cursor: null },
+      }),
+    ).rejects.toThrow("Page size must be between 1 and 100");
+  }
+});

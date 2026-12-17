@@ -1,5 +1,10 @@
 import { Networks, xdr } from "@stellar/stellar-sdk";
 
+import {
+  decodeContractInstanceExecutable,
+  deriveContractInstanceKey,
+} from "./contract-ops-ledger-keys.ts";
+
 export const TESTNET_CONTRACT_OPS_RPC_DEFAULT_URL = "https://soroban-testnet.stellar.org";
 export const TESTNET_CONTRACT_OPS_RPC_TIMEOUT_MS = 8_000;
 export const TESTNET_CONTRACT_OPS_RPC_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -23,6 +28,23 @@ export type TestnetContractOpsLedgerEntriesResult =
       ok: false;
       reason: TestnetContractOpsRpcFailureReason;
     };
+
+export type TestnetContractOpsTtlObservation = Readonly<{
+  liveUntilLedgerSeq: number;
+  observedLedger: number;
+  remainingLedgers: number;
+  observedAt: number;
+  wasmHash: string;
+}>;
+
+export type TestnetContractOpsTtlResult =
+  | {
+      ok: true;
+      outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported";
+      instance?: TestnetContractOpsTtlObservation;
+      code?: TestnetContractOpsTtlObservation;
+    }
+  | { ok: false; reason: TestnetContractOpsRpcFailureReason | "invalid_contract_id" };
 
 export type TestnetContractOpsRpcOptions = Readonly<{
   /** Trusted server-side HTTPS endpoint. Never pass a browser-supplied URL. */
@@ -62,6 +84,92 @@ export async function readTestnetContractOpsLedgerEntries(
   const encodedKeys = encodeKeys(keys);
   if (encodedKeys === null) return { ok: false, reason: "invalid_keys" };
 
+  return runTestnetRead(options, (endpoint, requestFetch, signal) =>
+    readLedgerEntries(endpoint, encodedKeys, requestFetch, signal),
+  );
+}
+
+/** Discover the executable, then observe the instance and its linked WASM code together. */
+export async function readTestnetContractOpsTtl(
+  contractId: string,
+  options: TestnetContractOpsRpcOptions = {},
+): Promise<TestnetContractOpsTtlResult> {
+  let instanceKey: xdr.LedgerKey;
+  try {
+    instanceKey = deriveContractInstanceKey(contractId);
+  } catch {
+    return { ok: false, reason: "invalid_contract_id" };
+  }
+
+  return runTestnetRead(options, async (endpoint, requestFetch, signal) => {
+    const instanceKeyXdr = instanceKey.toXDR("base64");
+    const discovery = await readLedgerEntries(endpoint, [instanceKeyXdr], requestFetch, signal);
+    if (!discovery.ok) return discovery;
+
+    const discoveredRow = findUniqueRow(discovery.entries, instanceKeyXdr);
+    const discoveredExecutable = decodeInstance(instanceKey, discoveredRow);
+    if (discoveredExecutable.kind === "unsupported") {
+      return { ok: true, outcome: "unsupported" };
+    }
+    if (discoveredExecutable.kind !== "wasm") {
+      return { ok: true, outcome: "unavailable" };
+    }
+
+    const codeKey = discoveredExecutable.codeKey;
+    const codeKeyXdr = codeKey.toXDR("base64");
+    const paired = await readLedgerEntries(
+      endpoint,
+      [instanceKeyXdr, codeKeyXdr],
+      requestFetch,
+      signal,
+    );
+    if (!paired.ok) return paired;
+    if (paired.latestLedger < discovery.latestLedger) {
+      return { ok: true, outcome: "unavailable" };
+    }
+
+    const instanceRow = findUniqueRow(paired.entries, instanceKeyXdr);
+    const executable = decodeInstance(instanceKey, instanceRow);
+    if (executable.kind === "unsupported") {
+      return { ok: true, outcome: "unsupported" };
+    }
+    if (executable.kind !== "wasm") {
+      return { ok: true, outcome: "unavailable" };
+    }
+
+    const observedAt = Date.now();
+    const instance = normalizeTtl(
+      instanceRow,
+      paired.latestLedger,
+      observedAt,
+      executable.wasmHash,
+    );
+    const codeRow = findUniqueRow(paired.entries, codeKeyXdr);
+    const code =
+      executable.wasmHash === discoveredExecutable.wasmHash && isMatchingCode(codeKey, codeRow)
+        ? normalizeTtl(codeRow, paired.latestLedger, observedAt, executable.wasmHash)
+        : undefined;
+
+    if (instance && code) return { ok: true, outcome: "success", instance, code };
+    if (instance) return { ok: true, outcome: "instance_only", instance };
+    if (code) return { ok: true, outcome: "code_only", code };
+    return { ok: true, outcome: "unavailable" };
+  });
+}
+
+type RpcFailure = { ok: false; reason: TestnetContractOpsRpcFailureReason };
+
+async function runTestnetRead<T extends { ok: boolean }>(
+  options: TestnetContractOpsRpcOptions,
+  operation: (
+    endpoint: string,
+    requestFetch: typeof globalThis.fetch,
+    signal: AbortSignal,
+  ) => Promise<T | RpcFailure>,
+): Promise<T | RpcFailure> {
+  const endpoint = resolveEndpoint(options.rpcUrl);
+  if (endpoint === null) return { ok: false, reason: "invalid_endpoint" };
+
   const timeoutMs = options.timeoutMs ?? TESTNET_CONTRACT_OPS_RPC_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
     return { ok: false, reason: "invalid_configuration" };
@@ -71,20 +179,37 @@ export async function readTestnetContractOpsLedgerEntries(
   if (typeof requestFetch !== "function") return { ok: false, reason: "rpc_unavailable" };
 
   const deadline = createDeadline(timeoutMs);
-  const operation = readEntries(endpoint, encodedKeys, requestFetch, deadline.signal);
-  const timeout = new Promise<TestnetContractOpsLedgerEntriesResult>((resolve) => {
+  const work = (async () => {
+    const network = await rpcRequest(
+      endpoint,
+      "getNetwork",
+      undefined,
+      requestFetch,
+      deadline.signal,
+    );
+    if (network.status === "error") return { ok: false, reason: network.reason } as RpcFailure;
+    if (!isRecord(network.value) || typeof network.value.passphrase !== "string") {
+      return { ok: false, reason: "malformed_response" } as RpcFailure;
+    }
+    if (network.value.passphrase !== Networks.TESTNET) {
+      return { ok: false, reason: "wrong_network" } as RpcFailure;
+    }
+    if (deadline.signal.aborted) return { ok: false, reason: "timeout" } as RpcFailure;
+    return operation(endpoint, requestFetch, deadline.signal);
+  })();
+  const timeout = new Promise<RpcFailure>((resolve) => {
     const timer = setTimeout(() => {
       deadline.dispose();
       resolve({ ok: false, reason: "timeout" });
     }, timeoutMs);
-    operation.then(
+    work.then(
       () => clearTimeout(timer),
       () => clearTimeout(timer),
     );
   });
 
   try {
-    const result = await Promise.race([operation, timeout]);
+    const result = await Promise.race([work, timeout]);
     return deadline.didTimeout() ? { ok: false, reason: "timeout" } : result;
   } catch {
     return deadline.didTimeout()
@@ -129,6 +254,73 @@ function encodeKeys(keys: readonly xdr.LedgerKey[]): string[] | null {
   }
 }
 
+function findUniqueRow(
+  entries: readonly unknown[],
+  expectedKey: string,
+): Record<string, unknown> | undefined {
+  let match: Record<string, unknown> | undefined;
+  for (const entry of entries) {
+    if (!isRecord(entry) || entry.key !== expectedKey) continue;
+    if (match) return undefined;
+    match = entry;
+  }
+  return match;
+}
+
+function decodeInstance(instanceKey: xdr.LedgerKey, row: Record<string, unknown> | undefined) {
+  if (typeof row?.xdr !== "string") {
+    return decodeContractInstanceExecutable(instanceKey, undefined);
+  }
+  try {
+    return decodeContractInstanceExecutable(
+      instanceKey,
+      xdr.LedgerEntryData.fromXDR(row.xdr, "base64"),
+    );
+  } catch {
+    return decodeContractInstanceExecutable(instanceKey, undefined);
+  }
+}
+
+function isMatchingCode(codeKey: xdr.LedgerKey, row: Record<string, unknown> | undefined): boolean {
+  if (typeof row?.xdr !== "string") return false;
+  try {
+    const code = xdr.LedgerEntryData.fromXDR(row.xdr, "base64").contractCode();
+    return code.hash().equals(codeKey.contractCode().hash());
+  } catch {
+    return false;
+  }
+}
+
+function normalizeTtl(
+  row: Record<string, unknown> | undefined,
+  observedLedger: number,
+  observedAt: number,
+  wasmHash: string,
+): TestnetContractOpsTtlObservation | undefined {
+  const liveUntilLedgerSeq = row?.liveUntilLedgerSeq;
+  const lastModifiedLedgerSeq = row?.lastModifiedLedgerSeq;
+  if (
+    typeof liveUntilLedgerSeq !== "number" ||
+    !Number.isSafeInteger(liveUntilLedgerSeq) ||
+    liveUntilLedgerSeq < observedLedger ||
+    liveUntilLedgerSeq > 0xffffffff ||
+    (lastModifiedLedgerSeq !== undefined &&
+      (typeof lastModifiedLedgerSeq !== "number" ||
+        !Number.isSafeInteger(lastModifiedLedgerSeq) ||
+        lastModifiedLedgerSeq < 1 ||
+        lastModifiedLedgerSeq > observedLedger))
+  ) {
+    return undefined;
+  }
+  return {
+    liveUntilLedgerSeq,
+    observedLedger,
+    remainingLedgers: liveUntilLedgerSeq - observedLedger,
+    observedAt,
+    wasmHash,
+  };
+}
+
 function createDeadline(timeoutMs: number): Deadline {
   const controller = new AbortController();
   let timedOut = false;
@@ -144,20 +336,12 @@ function createDeadline(timeoutMs: number): Deadline {
   };
 }
 
-async function readEntries(
+async function readLedgerEntries(
   endpoint: string,
   keys: readonly string[],
   requestFetch: typeof globalThis.fetch,
   signal: AbortSignal,
 ): Promise<TestnetContractOpsLedgerEntriesResult> {
-  const network = await rpcRequest(endpoint, "getNetwork", undefined, requestFetch, signal);
-  if (network.status === "error") return { ok: false, reason: network.reason };
-  if (!isRecord(network.value) || typeof network.value.passphrase !== "string") {
-    return { ok: false, reason: "malformed_response" };
-  }
-  if (network.value.passphrase !== Networks.TESTNET) {
-    return { ok: false, reason: "wrong_network" };
-  }
   if (signal.aborted) return { ok: false, reason: "timeout" };
 
   const ledger = await rpcRequest(endpoint, "getLedgerEntries", { keys }, requestFetch, signal);

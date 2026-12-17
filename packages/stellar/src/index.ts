@@ -2,6 +2,7 @@ export * from "./auth.ts";
 export * from "./checkout.ts";
 export * from "./contract-config.ts";
 export * from "./contract-ops-ledger-keys.ts";
+export * from "./contract-ops-rpc.ts";
 export * from "./contract-invocation.ts";
 export * from "./contract-arguments.ts";
 export * from "./contract-spec.ts";

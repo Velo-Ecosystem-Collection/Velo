@@ -218,7 +218,9 @@ async function rpcRequest(
     return { status: "error", reason: "malformed_response" };
   }
   if (envelope.error !== undefined) return { status: "error", reason: "rpc_unavailable" };
-  if (!Object.hasOwn(envelope, "result")) return { status: "error", reason: "malformed_response" };
+  if (!Object.prototype.hasOwnProperty.call(envelope, "result")) {
+    return { status: "error", reason: "malformed_response" };
+  }
   return { status: "ok", value: envelope.result };
 }
 

@@ -85,6 +85,11 @@ test("reads both TTLs from the paired response regardless of row order", async (
     wasmHash: hash.toString("hex"),
   });
   assert.equal(result.code?.remainingLedgers, 0);
+  const suppliedLowTtlThreshold = 0;
+  assert.equal(result.instance?.remainingLedgers, suppliedLowTtlThreshold);
+  assert.equal(result.code?.remainingLedgers, suppliedLowTtlThreshold);
+  assert.ok(result.instance);
+  assert.ok(result.instance.remainingLedgers <= suppliedLowTtlThreshold);
   assert.equal(result.code?.observedAt, result.instance?.observedAt);
   assert.ok(
     result.instance && result.instance.observedAt >= before && result.instance.observedAt <= after,
@@ -98,6 +103,18 @@ test("reads both TTLs from the paired response regardless of row order", async (
     instanceKey.toXDR("base64"),
     codeKey.toXDR("base64"),
   ]);
+});
+
+test("classifies missing discovery and paired entries as unavailable", async () => {
+  const missingDiscovery = reader([], [instanceRow(), codeRow()]);
+  const first = await readTestnetContractOpsTtl(contractId, { fetch: missingDiscovery.fetcher });
+  assert.deepEqual(first, { ok: true, outcome: "unavailable" });
+  assert.equal(missingDiscovery.requests.length, 2);
+
+  const missingPair = reader([instanceRow()], []);
+  const second = await readTestnetContractOpsTtl(contractId, { fetch: missingPair.fetcher });
+  assert.deepEqual(second, { ok: true, outcome: "unavailable" });
+  assert.equal(missingPair.requests.length, 3);
 });
 
 test("keeps the verified entry when the other TTL is missing or invalid", async () => {
@@ -115,6 +132,22 @@ test("keeps the verified entry when the other TTL is missing or invalid", async 
   if (second.ok) {
     assert.equal(second.instance, undefined);
     assert.equal(second.code?.remainingLedgers, 59);
+  }
+});
+
+test("rejects malformed, expired, and out-of-range TTL values independently", async () => {
+  const invalidTtls: unknown[] = ["160", -1, 0, 0x1_0000_0000, 100];
+  for (const liveUntilLedgerSeq of invalidTtls) {
+    const { fetcher } = reader(
+      [instanceRow()],
+      [instanceRow(), codeRow(hash, liveUntilLedgerSeq)],
+    );
+    const result = await readTestnetContractOpsTtl(contractId, { fetch: fetcher });
+    assert.equal(result.ok && result.outcome, "instance_only");
+    if (result.ok) {
+      assert.equal(result.instance?.remainingLedgers, 49);
+      assert.equal(result.code, undefined);
+    }
   }
 });
 

@@ -138,10 +138,7 @@ test("keeps the verified entry when the other TTL is missing or invalid", async 
 test("rejects malformed, expired, and out-of-range TTL values independently", async () => {
   const invalidTtls: unknown[] = ["160", -1, 0, 0x1_0000_0000, 100];
   for (const liveUntilLedgerSeq of invalidTtls) {
-    const { fetcher } = reader(
-      [instanceRow()],
-      [instanceRow(), codeRow(hash, liveUntilLedgerSeq)],
-    );
+    const { fetcher } = reader([instanceRow()], [instanceRow(), codeRow(hash, liveUntilLedgerSeq)]);
     const result = await readTestnetContractOpsTtl(contractId, { fetch: fetcher });
     assert.equal(result.ok && result.outcome, "instance_only");
     if (result.ok) {

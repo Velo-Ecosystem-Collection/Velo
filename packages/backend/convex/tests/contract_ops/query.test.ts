@@ -87,9 +87,15 @@ test("owners, editors, and viewers can read only their project's tracker project
   const editorAddress = Keypair.random().publicKey();
   const viewerAddress = Keypair.random().publicKey();
   const projectId = await createProject(t, "contractops-query-roles");
+  const otherProjectId = await createProject(
+    t,
+    "contractops-query-same-contract",
+    Keypair.random().publicKey(),
+  );
   const editor = asWallet(t, editorAddress);
   const viewer = asWallet(t, viewerAddress);
   const { trackerId, projectContractId } = await createTracker(t, projectId, CONTRACT_ID, true);
+  await createTracker(t, otherProjectId, CONTRACT_ID);
 
   await t.run(async (ctx) => {
     await ctx.db.insert("projectMemberships", {

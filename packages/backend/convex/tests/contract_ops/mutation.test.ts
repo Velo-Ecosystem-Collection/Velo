@@ -221,10 +221,6 @@ test("retired projects, missing links, foreign links, inactive links, and malfor
   );
   const activeLinkId = await createProjectContract(t, projectId);
   const foreignLinkId = await createProjectContract(t, otherProjectId);
-  const inactiveLinkId = await createProjectContract(t, projectId, { status: "pending_add" });
-  const malformedLinkId = await createProjectContract(t, projectId, {
-    contractId: "not-a-contract",
-  });
   const deletedLinkId = await createProjectContract(t, projectId);
   await t.run(async (ctx) => {
     await ctx.db.delete("projectContracts", deletedLinkId);
@@ -240,6 +236,15 @@ test("retired projects, missing links, foreign links, inactive links, and malfor
 
   const activeProjectId = await createProject(t, "contractops-start-active-project");
   const activeProjectOwner = asWallet(t, OWNER);
+  const inactiveLinkIds = await Promise.all(
+    (["pending_add", "pending_remove", "contract_error", "stale"] as const).map((status) =>
+      createProjectContract(t, activeProjectId, { status }),
+    ),
+  );
+  const malformedLinkId = await createProjectContract(t, activeProjectId, {
+    contractId: "not-a-contract",
+  });
+
   await expect(
     activeProjectOwner.mutation(internal.contract_ops.mutation.startTracking, {
       projectId: activeProjectId,
@@ -252,18 +257,29 @@ test("retired projects, missing links, foreign links, inactive links, and malfor
       projectContractId: foreignLinkId,
     }),
   ).rejects.toThrow("Active project contract unavailable");
-  await expect(
-    activeProjectOwner.mutation(internal.contract_ops.mutation.startTracking, {
-      projectId: activeProjectId,
-      projectContractId: inactiveLinkId,
-    }),
-  ).rejects.toThrow("Active project contract unavailable");
+  for (const projectContractId of inactiveLinkIds) {
+    await expect(
+      activeProjectOwner.mutation(internal.contract_ops.mutation.startTracking, {
+        projectId: activeProjectId,
+        projectContractId,
+      }),
+    ).rejects.toThrow("Only active project contracts can be tracked");
+  }
   await expect(
     activeProjectOwner.mutation(internal.contract_ops.mutation.startTracking, {
       projectId: activeProjectId,
       projectContractId: malformedLinkId,
     }),
-  ).rejects.toThrow();
+  ).rejects.toThrow("Invalid Stellar contract ID");
+
+  const trackers = await t.run(
+    async (ctx) =>
+      await ctx.db
+        .query("contractOpsTrackers")
+        .withIndex("by_project_id_and_contract_id", (q) => q.eq("projectId", activeProjectId))
+        .take(10),
+  );
+  expect(trackers).toHaveLength(0);
 });
 
 test("a recreated Registry link requires removal of its previous tracker first", async () => {
@@ -295,8 +311,11 @@ test("owners and editors can untrack without deleting the official Registry link
   const t = convexTest(schema, modules);
   const projectId = await createProject(t, "contractops-stop-roles");
   const projectContractId = await createProjectContract(t, projectId);
+  const editorProjectContractId = await createProjectContract(t, projectId, {
+    contractId: "CDLZFC3SYJYGW4N2X5Z4LRDNGPFRBRHP5CAUY6TXQLN2PQXXMM7GRR4A",
+  });
   const editorAddress = Keypair.random().publicKey();
-  const trackerId = await t.run(async (ctx) => {
+  const trackerIds = await t.run(async (ctx) => {
     await ctx.db.insert("projectMemberships", {
       projectId,
       walletAddress: editorAddress,
@@ -305,23 +324,36 @@ test("owners and editors can untrack without deleting the official Registry link
       createdAt: NOW,
       updatedAt: NOW,
     });
-    return await ctx.db.insert("contractOpsTrackers", {
-      projectId,
-      projectContractId,
-      contractId: CONTRACT_ID,
-      network: "testnet",
-      createdAt: NOW,
-      updatedAt: NOW,
-    });
+    return await Promise.all(
+      [projectContractId, editorProjectContractId].map((linkId) =>
+        ctx.db.insert("contractOpsTrackers", {
+          projectId,
+          projectContractId: linkId,
+          contractId:
+            linkId === projectContractId
+              ? CONTRACT_ID
+              : "CDLZFC3SYJYGW4N2X5Z4LRDNGPFRBRHP5CAUY6TXQLN2PQXXMM7GRR4A",
+          network: "testnet" as const,
+          createdAt: NOW,
+          updatedAt: NOW,
+        }),
+      ),
+    );
   });
 
+  await asWallet(t, OWNER).mutation(api.contract_ops.mutation.stopTracking, {
+    projectId,
+    trackerId: trackerIds[0],
+  });
   await asWallet(t, editorAddress).mutation(api.contract_ops.mutation.stopTracking, {
     projectId,
-    trackerId,
+    trackerId: trackerIds[1],
   });
 
-  expect(await t.run(async (ctx) => await ctx.db.get(trackerId))).toBeNull();
+  expect(await t.run(async (ctx) => await ctx.db.get(trackerIds[0]))).toBeNull();
+  expect(await t.run(async (ctx) => await ctx.db.get(trackerIds[1]))).toBeNull();
   expect(await t.run(async (ctx) => await ctx.db.get(projectContractId))).not.toBeNull();
+  expect(await t.run(async (ctx) => await ctx.db.get(editorProjectContractId))).not.toBeNull();
 });
 
 test("repeated and concurrent untracking is safe and a stale retry preserves a new tracker", async () => {
@@ -390,16 +422,17 @@ test("untracking rejects unauthorized, retired, foreign, and invalid tracker req
   const foreignProjectId = await createProject(t, "contractops-stop-foreign");
   const projectContractId = await createProjectContract(t, projectId);
   const foreignProjectContractId = await createProjectContract(t, foreignProjectId);
-  const trackerId = await t.run(async (ctx) => {
+  const { trackerId, foreignTrackerId, viewerAddress } = await t.run(async (ctx) => {
+    const viewerAddress = Keypair.random().publicKey();
     await ctx.db.insert("projectMemberships", {
       projectId,
-      walletAddress: Keypair.random().publicKey(),
+      walletAddress: viewerAddress,
       role: "viewer",
       addedBy: OWNER,
       createdAt: NOW,
       updatedAt: NOW,
     });
-    return await ctx.db.insert("contractOpsTrackers", {
+    const trackerId = await ctx.db.insert("contractOpsTrackers", {
       projectId,
       projectContractId,
       contractId: CONTRACT_ID,
@@ -407,6 +440,15 @@ test("untracking rejects unauthorized, retired, foreign, and invalid tracker req
       createdAt: NOW,
       updatedAt: NOW,
     });
+    const foreignTrackerId = await ctx.db.insert("contractOpsTrackers", {
+      projectId: foreignProjectId,
+      projectContractId: foreignProjectContractId,
+      contractId: "CDLZFC3SYJYGW4N2X5Z4LRDNGPFRBRHP5CAUY6TXQLN2PQXXMM7GRR4A",
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    return { trackerId, foreignTrackerId, viewerAddress };
   });
   const args = { projectId, trackerId };
 
@@ -420,11 +462,14 @@ test("untracking rejects unauthorized, retired, foreign, and invalid tracker req
     ),
   ).rejects.toThrow("Unauthorized");
   await expect(
+    asWallet(t, viewerAddress).mutation(api.contract_ops.mutation.stopTracking, args),
+  ).rejects.toThrow("Editor access required");
+  await expect(
     asWallet(t, OWNER).mutation(api.contract_ops.mutation.stopTracking, {
       projectId,
-      trackerId: foreignProjectContractId as unknown as Id<"contractOpsTrackers">,
+      trackerId: foreignTrackerId,
     }),
-  ).rejects.toThrow();
+  ).rejects.toThrow("Tracker unavailable");
   await expect(
     asWallet(t, OWNER).mutation(api.contract_ops.mutation.stopTracking, {
       ...args,
@@ -443,4 +488,5 @@ test("untracking rejects unauthorized, retired, foreign, and invalid tracker req
     asWallet(t, OWNER).mutation(api.contract_ops.mutation.stopTracking, args),
   ).rejects.toThrow("Project is retired");
   expect(await t.run(async (ctx) => await ctx.db.get(trackerId))).not.toBeNull();
+  expect(await t.run(async (ctx) => await ctx.db.get(foreignTrackerId))).not.toBeNull();
 });

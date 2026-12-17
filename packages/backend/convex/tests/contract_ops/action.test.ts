@@ -3,7 +3,7 @@
 import { Keypair } from "@repo/stellar";
 import { readTestnetContractOpsTtl } from "@repo/stellar/contract-ops-rpc";
 import { convexTest } from "convex-test";
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import type { Id } from "../../_generated/dataModel";
 import type { TestnetContractOpsTtlResult } from "@repo/stellar/contract-ops-rpc";
@@ -16,6 +16,7 @@ vi.mock("@repo/stellar/contract-ops-rpc", () => ({
 }));
 
 beforeEach(() => vi.clearAllMocks());
+afterEach(() => vi.useRealTimers());
 
 const modules = import.meta.glob("../../**/*.ts");
 const OWNER = "GCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVYOJR";
@@ -113,6 +114,7 @@ test("confirmed WASM without a valid TTL can be tracked, while unsupported insta
 test("denied tracking makes no RPC call and refresh failure retains verified readings", async () => {
   const t = convexTest(schema, modules);
   const target = await createTarget(t);
+  vi.useFakeTimers();
   const viewer = Keypair.random().publicKey();
   await t.run(async (ctx) => {
     await ctx.db.insert("projectMemberships", {
@@ -130,26 +132,19 @@ test("denied tracking makes no RPC call and refresh failure retains verified rea
   });
   expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
 
-  const trackerId = await asWallet(t, OWNER).mutation(
-    internal.contract_ops.mutation.startTracking,
-    target,
-  );
-  await t.run(async (ctx) => {
-    await ctx.db.patch(trackerId, {
-      lastGoodInstance: {
-        liveUntilLedgerSeq: OBSERVATION.liveUntilLedgerSeq,
-        observedLedger: OBSERVATION.observedLedger,
-        observedAt: OBSERVATION.observedAt,
-        wasmHash: OBSERVATION.wasmHash,
-      },
-      lastGoodCode: {
-        liveUntilLedgerSeq: OBSERVATION.liveUntilLedgerSeq,
-        observedLedger: OBSERVATION.observedLedger,
-        observedAt: OBSERVATION.observedAt,
-        wasmHash: OBSERVATION.wasmHash,
-      },
-    });
-  });
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  const started = await asWallet(t, OWNER).action(api.contract_ops.action.startTracking, target);
+  expect(started.status).toBe("tracked");
+  if (started.status !== "tracked") throw new Error("Tracking did not complete");
+  const trackerId = started.trackerId;
+  expect(
+    await asWallet(t, viewer).action(api.contract_ops.action.refresh, {
+      projectId: target.projectId,
+      trackerId,
+    }),
+  ).toEqual({ status: "unauthorized" });
+  expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(30_001);
   setReading({ ok: false, reason: "timeout" });
   expect(
     await asWallet(t, OWNER).action(api.contract_ops.action.refresh, {
@@ -157,10 +152,88 @@ test("denied tracking makes no RPC call and refresh failure retains verified rea
       trackerId,
     }),
   ).toEqual({ status: "refreshed", trackerId });
-  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
-  expect(tracker?.latestAttempt?.outcome).toBe("unavailable");
-  expect(tracker?.lastGoodInstance?.observedLedger).toBe(200);
-  expect(tracker?.lastGoodCode?.observedLedger).toBe(200);
+  const page = await asWallet(t, OWNER).query(api.contract_ops.query.listByProject, {
+    projectId: target.projectId,
+    paginationOpts: { numItems: 10, cursor: null },
+  });
+  expect(page.page).toEqual([
+    {
+      trackerId,
+      projectContractId: target.projectContractId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      latestAttempt: { outcome: "unavailable", attemptedAt: expect.any(Number) },
+      lastGoodInstance: {
+        liveUntilLedgerSeq: 240,
+        observedLedger: 200,
+        observedAt: OBSERVATION.observedAt,
+        wasmHash: "a".repeat(64),
+      },
+      lastGoodCode: {
+        liveUntilLedgerSeq: 240,
+        observedLedger: 200,
+        observedAt: OBSERVATION.observedAt,
+        wasmHash: "a".repeat(64),
+      },
+    },
+  ]);
+});
+
+test("unauthenticated and non-member callers cannot start or refresh contracts", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  const stranger = Keypair.random().publicKey();
+  const trackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    target,
+  );
+
+  expect(await t.action(api.contract_ops.action.startTracking, target)).toEqual({
+    status: "unauthorized",
+  });
+  expect(
+    await t.action(api.contract_ops.action.refresh, {
+      projectId: target.projectId,
+      trackerId,
+    }),
+  ).toEqual({ status: "unauthorized" });
+  expect(await asWallet(t, stranger).action(api.contract_ops.action.startTracking, target)).toEqual(
+    {
+      status: "unauthorized",
+    },
+  );
+  expect(
+    await asWallet(t, stranger).action(api.contract_ops.action.refresh, {
+      projectId: target.projectId,
+      trackerId,
+    }),
+  ).toEqual({ status: "unauthorized" });
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+});
+
+test("cross-project links and trackers are rejected before the RPC read", async () => {
+  const t = convexTest(schema, modules);
+  const first = await createTarget(t);
+  const second = await createTarget(t);
+  await asWallet(t, OWNER).mutation(internal.contract_ops.mutation.startTracking, first);
+  const secondTracker = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    second,
+  );
+
+  expect(
+    await asWallet(t, OWNER).action(api.contract_ops.action.startTracking, {
+      projectId: first.projectId,
+      projectContractId: second.projectContractId,
+    }),
+  ).toEqual({ status: "unavailable" });
+  expect(
+    await asWallet(t, OWNER).action(api.contract_ops.action.refresh, {
+      projectId: first.projectId,
+      trackerId: secondTracker,
+    }),
+  ).toEqual({ status: "unavailable" });
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
 });
 
 test("cooldown is shared across operators and a late refresh cannot restore an untracked row", async () => {
@@ -208,6 +281,9 @@ test("cooldown is shared across operators and a late refresh cannot restore an u
   releaseReading?.({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
   expect(await pending).toEqual({ status: "stale" });
   expect(await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId))).toBeNull();
+  expect(
+    await t.run((ctx) => ctx.db.get("projectContracts", target.projectContractId)),
+  ).not.toBeNull();
 });
 
 test("a late refresh is discarded after editor access is revoked", async () => {
@@ -229,6 +305,11 @@ test("a late refresh is discarded after editor access is revoked", async () => {
     internal.contract_ops.mutation.startTracking,
     target,
   );
+  const owner = asWallet(t, OWNER);
+  const beforeRefresh = await owner.query(api.contract_ops.query.listByProject, {
+    projectId: target.projectId,
+    paginationOpts: { numItems: 10, cursor: null },
+  });
   let releaseReading: ((result: TestnetContractOpsTtlResult) => void) | undefined;
   vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(
     new Promise((resolve) => {
@@ -241,11 +322,18 @@ test("a late refresh is discarded after editor access is revoked", async () => {
     trackerId,
   });
   await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(1));
-  await t.run((ctx) => ctx.db.delete(membershipId));
+  await owner.mutation(api.playground_projects.mutations.removeMember, {
+    projectId: target.projectId,
+    membershipId,
+  });
   releaseReading?.({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
 
   expect(await pending).toEqual({ status: "stale" });
-  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
-  expect(tracker?.latestAttempt).toBeUndefined();
-  expect(tracker?.lastGoodInstance).toBeUndefined();
+  expect(
+    await owner.query(api.contract_ops.query.listByProject, {
+      projectId: target.projectId,
+      paginationOpts: { numItems: 10, cursor: null },
+    }),
+  ).toEqual(beforeRefresh);
+  expect(beforeRefresh.page[0]?.trackerId).toBe(trackerId);
 });

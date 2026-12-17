@@ -135,6 +135,16 @@ test("keeps the verified entry when the other TTL is missing or invalid", async 
   }
 });
 
+test("marks a paired WASM instance verified when both TTL readings are unusable", async () => {
+  const unavailable = reader([instanceRow()], [instanceRow(hash, 0), codeRow(hash, 0)]);
+  const result = await readTestnetContractOpsTtl(contractId, { fetch: unavailable.fetcher });
+  assert.deepEqual(result, {
+    ok: true,
+    outcome: "unavailable",
+    verifiedWasmInstance: true,
+  });
+});
+
 test("rejects malformed, expired, and out-of-range TTL values independently", async () => {
   const invalidTtls: unknown[] = ["160", -1, 0, 0x1_0000_0000, 100];
   for (const liveUntilLedgerSeq of invalidTtls) {

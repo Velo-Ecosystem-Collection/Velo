@@ -41,6 +41,8 @@ export type TestnetContractOpsTtlResult =
   | {
       ok: true;
       outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported";
+      /** True when a paired ledger response confirmed a WASM instance even if its TTL was unusable. */
+      verifiedWasmInstance?: true;
       instance?: TestnetContractOpsTtlObservation;
       code?: TestnetContractOpsTtlObservation;
     }
@@ -153,7 +155,7 @@ export async function readTestnetContractOpsTtl(
     if (instance && code) return { ok: true, outcome: "success", instance, code };
     if (instance) return { ok: true, outcome: "instance_only", instance };
     if (code) return { ok: true, outcome: "code_only", code };
-    return { ok: true, outcome: "unavailable" };
+    return { ok: true, outcome: "unavailable", verifiedWasmInstance: true };
   });
 }
 

@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./contract-arguments": "./src/contract-arguments.ts",
     "./contract-config": "./src/contract-config.ts",
+    "./contract-ops-ledger-keys": "./src/contract-ops-ledger-keys.ts",
     "./event-monitor": "./src/event-monitor.ts",
     "./fee-bump": "./src/fee-bump.ts",
     "./fee-bump-rpc": "./src/fee-bump-rpc.ts",

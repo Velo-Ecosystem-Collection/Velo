@@ -2,7 +2,7 @@
 type: module
 area: projects
 status: current
-last_updated: 2026-12-17
+last_updated: 2026-12-18
 source_of_truth: repository
 ---
 
@@ -16,7 +16,7 @@ Connects a wallet-owned Velo project in Convex to a Soroban Registry project and
 
 Implemented in the Testnet alpha codebase; live deployment state must be checked against [[contracts/Contracts Overview]].
 
-ContractOps has project-scoped tracker storage, an authorized cursor-paginated project read, and authenticated start/refresh actions. Owners and editors can track active official project links and refresh observations. Repeated starts return the existing row without another RPC read. A confirmed WASM instance can be tracked with unavailable TTL readings, while unsupported or unconfirmed instances are not newly tracked. The shared reader verifies Testnet identity and paired instance/code entries. A project-wide 30-second cooldown limits reads. Completion rechecks current editor access, link status/revision, and row identity, preventing late refreshes after untracking, link changes, or membership revocation. Failed refreshes update attempt status while preserving last-good readings. Public untracking remains scoped to project and tracker ID, is retry-safe, and preserves the official Registry link. The dashboard remains subsequent work.
+ContractOps has project-scoped tracker storage, an authorized cursor-paginated project read, authenticated start/refresh actions, and an initial authenticated project dashboard route at `/projects/[projectId]/contractops`. The route waits for the existing viewer-authorized project query before starting the paginated tracker query, and provides loading, empty, inaccessible-project, and retryable read-error states. Owners, editors, and viewers can inspect tracker contract IDs. TTL detail rendering, track/refresh/untrack controls, and Observe navigation remain follow-on work. Owners and editors can track active official project links and refresh observations. Repeated starts return the existing row without another RPC read. A confirmed WASM instance can be tracked with unavailable TTL readings, while unsupported or unconfirmed instances are not newly tracked. The shared reader verifies Testnet identity and paired instance/code entries. A project-wide 30-second cooldown limits reads. Completion rechecks current editor access, link status/revision, and row identity, preventing late refreshes after untracking, link changes, or membership revocation. Failed refreshes update attempt status while preserving last-good readings. Public untracking remains scoped to project and tracker ID, is retry-safe, and preserves the official Registry link.
 
 `packages/backend/convex/tests/contract_ops/` covers these role and project boundaries with `convex-test`. Rejection fixtures for inactive links and malformed contract IDs must belong to the caller's active project so the intended status or address validation is reached before the foreign-link guard.
 

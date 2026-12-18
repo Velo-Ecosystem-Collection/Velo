@@ -55,6 +55,7 @@ test.describe("ContractOps project route", () => {
   });
 
   test("allows project viewers to read their tracked contracts", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
     await gotoContractOps(
       page,
       { session: "viewer", projectId: "project-gas-member" },
@@ -66,6 +67,40 @@ test.describe("ContractOps project route", () => {
       page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
     ).toHaveCount(2);
     await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+  });
+
+  test("shows separate TTL observations and marks them stale without another read", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await page.setViewportSize({ width: 360, height: 800 });
+    await gotoContractOps(
+      page,
+      { session: "viewer", projectId: "project-gas-member" },
+      memberProjectUrl,
+    );
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    const code = page.getByRole("region", { name: "WASM code" }).first();
+    await expect(instance.getByText("Live at last read")).toBeVisible();
+    await expect(code.getByText("Live at last read")).toBeVisible();
+    await expect(instance.getByText("1,010,000")).toBeVisible();
+    await expect(instance.getByText("1,000,000")).toBeVisible();
+    await expect(instance.getByText("10,000", { exact: true })).toBeVisible();
+    await expect(
+      instance.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true }),
+    ).toBeVisible();
+
+    const trackerReadsBeforeExpiry = (await fixtureCalls(page)).filter(
+      (call) => call.functionName === "contract_ops/query:listByProject",
+    ).length;
+    await page.clock.fastForward(5 * 60 * 1_000);
+    await expect(instance.getByText("Stale")).toBeVisible();
+    await expect(instance.getByText("Last known reading.")).toBeVisible();
+    const trackerReadsAfterExpiry = (await fixtureCalls(page)).filter(
+      (call) => call.functionName === "contract_ops/query:listByProject",
+    ).length;
+    expect(trackerReadsAfterExpiry).toBe(trackerReadsBeforeExpiry);
   });
 
   test("shows an empty state only after the authorized tracker read completes", async ({

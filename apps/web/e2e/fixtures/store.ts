@@ -1023,7 +1023,22 @@ export class GasFixtureStore {
     projectContractId: string;
     contractId: string;
     network: "testnet";
-    latestAttempt?: { outcome: "success"; attemptedAt: number };
+    latestAttempt?: {
+      outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported";
+      attemptedAt: number;
+    };
+    lastGoodInstance?: {
+      liveUntilLedgerSeq: number;
+      observedLedger: number;
+      observedAt: number;
+      wasmHash: string;
+    };
+    lastGoodCode?: {
+      liveUntilLedgerSeq: number;
+      observedLedger: number;
+      observedAt: number;
+      wasmHash: string;
+    };
   }[] {
     if (this.config.scenario === "contractops-empty") return [];
     return Array.from({ length: projectId === "project-gas-owner" ? 25 : 2 }, (_, index) => ({
@@ -1032,6 +1047,18 @@ export class GasFixtureStore {
       contractId: index % 2 === 0 ? VALID_CONTRACT_ID : SECOND_VALID_CONTRACT_ID,
       network: "testnet" as const,
       latestAttempt: { outcome: "success" as const, attemptedAt: OBSERVED_AT },
+      lastGoodInstance: {
+        liveUntilLedgerSeq: 1_010_000 + index,
+        observedLedger: 1_000_000 + index,
+        observedAt: OBSERVED_AT,
+        wasmHash: INNER_HASH,
+      },
+      lastGoodCode: {
+        liveUntilLedgerSeq: 1_020_000 + index,
+        observedLedger: 1_000_000 + index,
+        observedAt: OBSERVED_AT,
+        wasmHash: INNER_HASH,
+      },
     }));
   }
 

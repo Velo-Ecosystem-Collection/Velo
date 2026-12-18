@@ -68,6 +68,7 @@ test.describe("ContractOps project route", () => {
     ).toHaveCount(2);
     await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Track contract" })).toHaveCount(0);
+    await expect(page.getByLabel("Active Registry link")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Refresh/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Untrack contract/ })).toHaveCount(0);
   });
@@ -109,64 +110,105 @@ test.describe("ContractOps project route", () => {
     await expect(page.getByRole("status")).toContainText("Please wait 5 seconds");
   });
 
-  test("allows owners to refresh and confirms untracking before removing the tracker", async ({
+  test("supports the tracking lifecycle by keyboard and retains historical TTL values", async ({
     page,
   }) => {
-    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, {
+      session: "owner",
+      projectId: "project-gas-owner",
+      scenario: "contractops-lifecycle",
+    });
+    const selector = page.getByLabel("Active Registry link");
+    await selector.focus();
+    await page.keyboard.press("Tab");
+    const trackButton = page.getByRole("button", { name: "Track contract" });
+    await expect(trackButton).toBeFocused();
+    await page.keyboard.press("Enter");
+
+    const startName = "contract_ops/action:startTracking";
+    await expect
+      .poll(async () => (await fixtureCalls(page)).some((call) => call.functionName === startName))
+      .toBe(true);
+    await expect(page.getByRole("button", { name: "Working…" })).toBeDisabled();
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), startName);
     const tracker = page
       .getByRole("list", { name: "Tracked Testnet contracts" })
-      .getByRole("listitem")
-      .first();
-    await tracker.getByRole("button", { name: "Refresh" }).click();
+      .getByRole("listitem");
+    await expect(tracker).toHaveCount(1);
+    const instance = tracker.getByRole("region", { name: "Contract instance" });
+    const code = tracker.getByRole("region", { name: "WASM code" });
+    await expect(instance.getByText("Live at last read")).toBeVisible();
+    await expect(code.getByText("Live at last read")).toBeVisible();
+
+    const refreshButton = tracker.getByRole("button", { name: "Refresh" });
+    await refreshButton.focus();
+    await page.keyboard.press("Enter");
     const refreshName = "contract_ops/action:refresh";
-    await expect
-      .poll(async () =>
-        (await fixtureCalls(page)).some((call) => call.functionName === refreshName),
-      )
-      .toBe(true);
     await expect
       .poll(
         async () =>
-          (await fixtureCalls(page)).find((call) => call.functionName === refreshName)?.args,
+          (await fixtureCalls(page)).filter((call) => call.functionName === refreshName).length,
       )
-      .toMatchObject({
-        projectId: "project-gas-owner",
-        trackerId: "tracker-project-gas-owner-0",
-      });
-    await page.evaluate(
-      (name) =>
-        window.__veloGasE2E?.resolveNext(name, {
-          status: "refreshed",
-          trackerId: "tracker-project-gas-owner-0",
-        }),
-      refreshName,
-    );
-    await expect(page.getByRole("status")).toContainText("Refresh attempt completed");
+      .toBe(1);
+    await expect(refreshButton).toBeDisabled();
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), refreshName);
+    await expect(instance.getByText("Live at last read")).toBeVisible();
+    await expect(code.getByText("Unknown")).toBeVisible();
+    await expect(code.getByText("Last known reading.")).toBeVisible();
+    await expect(code.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true })).toBeVisible();
 
-    await tracker.getByRole("button", { name: /Untrack contract/ }).click();
+    await refreshButton.focus();
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).filter((call) => call.functionName === refreshName).length,
+      )
+      .toBe(2);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), refreshName);
+    await expect(tracker.getByText("Latest TTL read unavailable")).toBeVisible();
+    await expect(instance.getByText("Unknown")).toBeVisible();
+    await expect(code.getByText("Unknown")).toBeVisible();
+    await expect(instance.getByText("Last known reading.")).toBeVisible();
+    await expect(code.getByText("Last known reading.")).toBeVisible();
+    await expect(
+      instance.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true }),
+    ).toBeVisible();
+    await expect(code.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true })).toBeVisible();
+
+    const untrackTrigger = tracker.getByRole("button", { name: /Untrack contract/ });
+    await untrackTrigger.focus();
+    await page.keyboard.press("Enter");
     const dialog = page.getByRole("alertdialog");
+    const cancelButton = dialog.getByRole("button", { name: "Cancel" });
     await expect(dialog).toContainText("official Registry link remains active");
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    await expect(page.getByRole("button", { name: /Untrack contract/ })).toHaveCount(20);
-    await tracker.getByRole("button", { name: /Untrack contract/ }).click();
-    await page.getByRole("alertdialog").getByRole("button", { name: "Untrack contract" }).click();
+    await expect(cancelButton).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(untrackTrigger).toBeFocused();
+    expect(
+      (await fixtureCalls(page)).some(
+        (call) => call.functionName === "contract_ops/mutation:stopTracking",
+      ),
+    ).toBe(false);
+
+    await page.keyboard.press("Enter");
+    await expect(cancelButton).toBeFocused();
+    await page.keyboard.press("Tab");
+    const confirmButton = dialog.getByRole("button", { name: "Untrack contract" });
+    await expect(confirmButton).toBeFocused();
+    await page.keyboard.press("Enter");
     const mutationName = "contract_ops/mutation:stopTracking";
     await expect
       .poll(async () =>
         (await fixtureCalls(page)).some((call) => call.functionName === mutationName),
       )
       .toBe(true);
-    await expect
-      .poll(
-        async () =>
-          (await fixtureCalls(page)).find((call) => call.functionName === mutationName)?.args,
-      )
-      .toMatchObject({
-        projectId: "project-gas-owner",
-        trackerId: "tracker-project-gas-owner-0",
-      });
-    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name, null), mutationName);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
+    await expect(tracker).toHaveCount(0);
     await expect(page.getByRole("status")).toContainText("official Registry link remains active");
+    await expect(selector.locator("option")).toHaveCount(1);
   });
 
   test("shows separate TTL observations and marks them stale without another read", async ({

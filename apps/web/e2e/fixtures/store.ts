@@ -33,6 +33,7 @@ export type GasFixtureScenario =
   | "telemetry-read-error"
   | "contractops-empty"
   | "contractops-read-error"
+  | "contractops-lifecycle"
   | "balance-failure"
   | "balance-account-not-found"
   | "balance-cooldown";
@@ -99,6 +100,29 @@ type PaginationRecord = {
   visibleCount: number;
   nextCursor: string | null;
   initialCallId: number;
+};
+
+type ContractOpsFixtureTracker = {
+  trackerId: string;
+  projectContractId: string;
+  contractId: string;
+  network: "testnet";
+  latestAttempt?: {
+    outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported";
+    attemptedAt: number;
+  };
+  lastGoodInstance?: {
+    liveUntilLedgerSeq: number;
+    observedLedger: number;
+    observedAt: number;
+    wasmHash: string;
+  };
+  lastGoodCode?: {
+    liveUntilLedgerSeq: number;
+    observedLedger: number;
+    observedAt: number;
+    wasmHash: string;
+  };
 };
 
 const OWNER_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -393,6 +417,8 @@ export class GasFixtureStore {
     "not_configured";
   private generatedRelayerReady = false;
   private existingProjectManualRelayerReady = false;
+  private contractOpsLifecycleTrackers: ContractOpsFixtureTracker[] = [];
+  private contractOpsRefreshCount = 0;
   private connectionCount = 1;
   private isConnected = this.config.session !== "disconnected";
 
@@ -438,6 +464,8 @@ export class GasFixtureStore {
     this.existingProjectProvisioningState = "not_configured";
     this.generatedRelayerReady = false;
     this.existingProjectManualRelayerReady = false;
+    this.contractOpsLifecycleTrackers = [];
+    this.contractOpsRefreshCount = 0;
     this.queries.clear();
     this.pagination.clear();
     for (const call of this.calls) {
@@ -1040,28 +1068,10 @@ export class GasFixtureStore {
     }
   }
 
-  private contractOpsTrackersFor(projectId: GasFixtureProjectId): {
-    trackerId: string;
-    projectContractId: string;
-    contractId: string;
-    network: "testnet";
-    latestAttempt?: {
-      outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported";
-      attemptedAt: number;
-    };
-    lastGoodInstance?: {
-      liveUntilLedgerSeq: number;
-      observedLedger: number;
-      observedAt: number;
-      wasmHash: string;
-    };
-    lastGoodCode?: {
-      liveUntilLedgerSeq: number;
-      observedLedger: number;
-      observedAt: number;
-      wasmHash: string;
-    };
-  }[] {
+  private contractOpsTrackersFor(projectId: GasFixtureProjectId): ContractOpsFixtureTracker[] {
+    if (this.config.scenario === "contractops-lifecycle") {
+      return clone(this.contractOpsLifecycleTrackers);
+    }
     if (this.config.scenario === "contractops-empty") return [];
     return Array.from({ length: projectId === "project-gas-owner" ? 25 : 2 }, (_, index) => ({
       trackerId: `tracker-${projectId}-${index}`,
@@ -1085,7 +1095,55 @@ export class GasFixtureStore {
   }
 
   private defaultCompletion(call: GasFixtureCall): unknown {
-    if (call.functionName === "contract_ops/mutation:stopTracking") return null;
+    if (call.functionName === "contract_ops/action:startTracking") {
+      const tracker: ContractOpsFixtureTracker = {
+        trackerId: "tracker-contractops-lifecycle",
+        projectContractId: "project-contract-project-gas-owner-active",
+        contractId: VALID_CONTRACT_ID,
+        network: "testnet",
+        latestAttempt: { outcome: "success", attemptedAt: Date.now() },
+        lastGoodInstance: {
+          liveUntilLedgerSeq: 1_010_000,
+          observedLedger: 1_000_000,
+          observedAt: Date.now(),
+          wasmHash: INNER_HASH,
+        },
+        lastGoodCode: {
+          liveUntilLedgerSeq: 1_020_000,
+          observedLedger: 1_000_000,
+          observedAt: Date.now(),
+          wasmHash: INNER_HASH,
+        },
+      };
+      this.contractOpsLifecycleTrackers = [tracker];
+      this.notify();
+      return { status: "tracked", trackerId: tracker.trackerId };
+    }
+    if (call.functionName === "contract_ops/action:refresh") {
+      const tracker = this.contractOpsLifecycleTrackers[0];
+      if (tracker) {
+        const attemptedAt = Date.now();
+        if (this.contractOpsRefreshCount === 0) {
+          tracker.latestAttempt = { outcome: "instance_only", attemptedAt };
+          tracker.lastGoodInstance = {
+            liveUntilLedgerSeq: 1_011_000,
+            observedLedger: 1_001_000,
+            observedAt: attemptedAt,
+            wasmHash: INNER_HASH,
+          };
+        } else {
+          tracker.latestAttempt = { outcome: "unavailable", attemptedAt };
+        }
+        this.contractOpsRefreshCount += 1;
+        this.notify();
+        return { status: "refreshed", trackerId: tracker.trackerId };
+      }
+    }
+    if (call.functionName === "contract_ops/mutation:stopTracking") {
+      this.contractOpsLifecycleTrackers = [];
+      this.notify();
+      return null;
+    }
     if (call.functionName === "playground_projects/mutations:upsertMember") {
       const args = call.args as {
         projectId: GasFixtureProjectId;

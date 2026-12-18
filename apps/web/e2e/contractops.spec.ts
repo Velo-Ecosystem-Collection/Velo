@@ -30,6 +30,41 @@ async function fixtureCalls(page: Page) {
 }
 
 test.describe("ContractOps project route", () => {
+  test("links ContractOps from Observe for the selected project by keyboard", async ({ page }) => {
+    await page.addInitScript(
+      ({ key, value }) => {
+        localStorage.setItem(key, JSON.stringify(value));
+      },
+      {
+        key: FIXTURE_STORAGE_KEY,
+        value: { session: "settings-owner", projectId: "project-gas-owner" },
+      },
+    );
+    await page.goto("/dashboard");
+    await expect.poll(() => page.evaluate(() => Boolean(window.__veloGasE2E))).toBe(true);
+
+    const projectSwitcher = page.getByRole("button", { name: /Owner Gas Project/ }).first();
+    await projectSwitcher.click();
+    await page.getByRole("menuitem", { name: /member-only-gas-project/ }).click();
+    await expect(projectSwitcher).toContainText("/member-only-gas-project");
+
+    await page.getByRole("button", { name: "Observe", exact: true }).click();
+    const contractOpsLink = page.getByRole("link", { name: "ContractOps" });
+    await expect(contractOpsLink).toHaveAttribute(
+      "href",
+      "/projects/project-gas-member/contractops",
+    );
+    await contractOpsLink.focus();
+    await page.keyboard.press("Enter");
+
+    await expect(page).toHaveURL(memberProjectUrl);
+    await expect(page.getByRole("heading", { name: "Tracked contracts" })).toBeVisible();
+    await expect(
+      page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
+    ).toHaveCount(2);
+    await expect(contractOpsLink).toHaveAttribute("data-active", "true");
+  });
+
   test("shows the authorized project's tracked contracts and loads another page", async ({
     page,
   }) => {
@@ -270,6 +305,12 @@ test.describe("ContractOps project route", () => {
     );
 
     await expect(page.getByRole("heading", { name: "Project unavailable" })).toBeVisible();
+    await page.getByRole("button", { name: "Observe", exact: true }).click();
+    const contractOpsItem = page
+      .locator('[aria-disabled="true"]')
+      .filter({ hasText: "ContractOps" });
+    await expect(contractOpsItem).toHaveAttribute("aria-disabled", "true");
+    await expect(contractOpsItem).not.toHaveAttribute("href");
     const calls = await fixtureCalls(page);
     expect(calls.some((call) => call.functionName === "contract_ops/query:listByProject")).toBe(
       false,

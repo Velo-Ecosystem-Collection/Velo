@@ -181,6 +181,12 @@ export function AppSidebar({
           disabled: !activeProject,
         },
         {
+          title: "ContractOps",
+          url: `${projectBaseUrl}/contractops`,
+          icon: ActivityIcon,
+          disabled: !activeProject,
+        },
+        {
           title: "Webhooks",
           url: `${projectBaseUrl}/webhooks`,
           icon: WebhookIcon,

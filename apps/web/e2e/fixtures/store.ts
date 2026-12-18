@@ -831,7 +831,29 @@ export class GasFixtureStore {
           ? {
               ...this.projectForSettingsFixture(projectId, config.session),
               isOwner: role === "owner",
+              role,
             }
+          : null;
+      case "project_contracts/query:listByProject":
+        return projectId && role && !config.session.startsWith("settings-")
+          ? [
+              {
+                _id: `project-contract-${projectId}-active`,
+                projectId,
+                contractId: VALID_CONTRACT_ID,
+                status: "active",
+                createdAt: OBSERVED_AT,
+                updatedAt: OBSERVED_AT,
+              },
+              {
+                _id: `project-contract-${projectId}-pending`,
+                projectId,
+                contractId: SECOND_VALID_CONTRACT_ID,
+                status: "pending_add",
+                createdAt: OBSERVED_AT,
+                updatedAt: OBSERVED_AT,
+              },
+            ]
           : null;
       case "projects/query:listApiKeys":
         return clone(projectId ? this.apiKeys[projectId] : []);
@@ -1063,6 +1085,7 @@ export class GasFixtureStore {
   }
 
   private defaultCompletion(call: GasFixtureCall): unknown {
+    if (call.functionName === "contract_ops/mutation:stopTracking") return null;
     if (call.functionName === "playground_projects/mutations:upsertMember") {
       const args = call.args as {
         projectId: GasFixtureProjectId;
@@ -1298,6 +1321,9 @@ export class GasFixtureStore {
       "playground_projects/queries:listMembers",
       "projects/query:getById",
       "contract_ops/query:listByProject",
+      "contract_ops/action:startTracking",
+      "contract_ops/action:refresh",
+      "contract_ops/mutation:stopTracking",
       "projects/query:listApiKeys",
       "project_contracts/query:listByProject",
       "contract_events/query:listByProject",

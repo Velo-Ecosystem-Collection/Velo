@@ -4,13 +4,25 @@ import { useWallet } from "@/core/wallet/wallet-provider";
 import { api } from "@repo/backend/convex/_generated/api";
 import { Badge } from "@repo/ui/components/ui-customs/badge";
 import { Alert, AlertDescription, AlertTitle } from "@repo/ui/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@repo/ui/components/ui/alert-dialog";
 import { Button } from "@repo/ui/components/ui/button";
 import { Card, CardContent, CardHeader } from "@repo/ui/components/ui/card";
+import { NativeSelect, NativeSelectOption } from "@repo/ui/components/ui/native-select";
 import { Skeleton } from "@repo/ui/components/ui/skeleton";
-import { usePaginatedQuery, useQuery } from "convex/react";
-import { AlertCircleIcon, LockKeyholeIcon, RefreshCwIcon } from "lucide-react";
+import { useAction, useMutation, usePaginatedQuery, useQuery } from "convex/react";
+import { AlertCircleIcon, LockKeyholeIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
 import Link from "next/link";
-import { Component, type ErrorInfo, type ReactNode, useEffect, useState } from "react";
+import { Component, type ErrorInfo, type ReactNode, useEffect, useRef, useState } from "react";
 
 import type { Id } from "@repo/backend/convex/_generated/dataModel";
 
@@ -214,6 +226,10 @@ function ContractOpsObservationRow({
 function ContractOpsTrackerCard({
   tracker,
   now,
+  canManage,
+  busy,
+  onRefresh,
+  onUntrack,
 }: {
   tracker: {
     trackerId: Id<"contractOpsTrackers">;
@@ -226,12 +242,61 @@ function ContractOpsTrackerCard({
     lastGoodCode?: ContractOpsObservation;
   };
   now: number;
+  canManage: boolean;
+  busy: boolean;
+  onRefresh: (trackerId: Id<"contractOpsTrackers">) => void;
+  onUntrack: (trackerId: Id<"contractOpsTrackers">, contractId: string) => void;
 }) {
   const outcome = tracker.latestAttempt?.outcome;
 
   return (
     <li className="grid gap-4 rounded-md border p-4">
-      <p className="font-mono text-sm break-all">{tracker.contractId}</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="font-mono text-sm break-all">{tracker.contractId}</p>
+        {canManage ? (
+          <div className="flex gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => onRefresh(tracker.trackerId)}
+            >
+              <RefreshCwIcon /> Refresh
+            </Button>
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  aria-label={`Untrack contract ${tracker.contractId}`}
+                >
+                  <Trash2Icon /> Untrack
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Untrack this contract?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    This removes its saved TTL readings from ContractOps. The official Registry link
+                    remains active.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Cancel</AlertDialogCancel>
+                  <AlertDialogAction
+                    onClick={() => onUntrack(tracker.trackerId, tracker.contractId)}
+                  >
+                    Untrack contract
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          </div>
+        ) : null}
+      </div>
       {outcome === "unavailable" && tracker.latestAttempt ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
@@ -278,11 +343,84 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
     { initialNumItems: 20 },
   );
   const [now, setNow] = useState(() => Date.now());
+  const [selectedLinkId, setSelectedLinkId] = useState("");
+  const canManage = project?.role === "owner" || project?.role === "editor";
+  const links = useQuery(
+    api.project_contracts.query.listByProject,
+    wallet.address && project && canManage ? { projectId: typedProjectId } : "skip",
+  );
+  const activeLinks = links?.filter((link) => link.status === "active") ?? [];
+  const effectiveLinkId = activeLinks.some((link) => link._id === selectedLinkId)
+    ? selectedLinkId
+    : activeLinks[0]?._id;
+  const startTracking = useAction(api.contract_ops.action.startTracking);
+  const refresh = useAction(api.contract_ops.action.refresh);
+  const stopTracking = useMutation(api.contract_ops.mutation.stopTracking);
+  const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
+  const [feedback, setFeedback] = useState("");
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 15_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  async function runOperation(operation: () => Promise<string>) {
+    if (pendingRef.current) return;
+    pendingRef.current = true;
+    setPending(true);
+    setFeedback("");
+    try {
+      setFeedback(await operation());
+    } catch {
+      setFeedback("The request could not be completed. Check your access and try again.");
+    } finally {
+      pendingRef.current = false;
+      setPending(false);
+    }
+  }
+
+  function handleTrack() {
+    if (!effectiveLinkId) return;
+    void runOperation(async () => {
+      const result = await startTracking({
+        projectId: typedProjectId,
+        projectContractId: effectiveLinkId as Id<"projectContracts">,
+      });
+      if (result.status === "tracked") return "Contract tracking started.";
+      if (result.status === "already_tracked") return "This contract is already tracked.";
+      if (result.status === "cooldown")
+        return `Please wait ${Math.ceil(result.retryAfterMs / 1000)} seconds before another Testnet read.`;
+      if (result.status === "unsupported")
+        return "This contract type is not supported for TTL tracking.";
+      if (result.status === "stale")
+        return "The Registry link changed during the request. Reload the project and try again.";
+      return result.status === "unauthorized"
+        ? "Your project role no longer allows tracking."
+        : "The Testnet read is unavailable. Try again shortly.";
+    });
+  }
+
+  function handleRefresh(trackerId: Id<"contractOpsTrackers">) {
+    void runOperation(async () => {
+      const result = await refresh({ projectId: typedProjectId, trackerId });
+      if (result.status === "refreshed")
+        return "Refresh attempt completed. Review the observation status for the latest reading.";
+      if (result.status === "cooldown")
+        return `Please wait ${Math.ceil(result.retryAfterMs / 1000)} seconds before another Testnet read.`;
+      if (result.status === "stale")
+        return "The tracked Registry link changed during the request. Reload and try again.";
+      if (result.status === "unauthorized") return "Your project role no longer allows refreshing.";
+      return "The Testnet read is unavailable. Previous readings are retained when available.";
+    });
+  }
+
+  function handleUntrack(trackerId: Id<"contractOpsTrackers">) {
+    void runOperation(async () => {
+      await stopTracking({ projectId: typedProjectId, trackerId });
+      return "Contract untracked. Its official Registry link remains active.";
+    });
+  }
 
   if (!wallet.address || project === undefined) {
     return <ContractOpsLoadingState />;
@@ -306,6 +444,59 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
         </p>
       </header>
 
+      {canManage ? (
+        <Card>
+          <CardHeader>
+            <h2 className="text-lg font-semibold">Track a contract</h2>
+          </CardHeader>
+          <CardContent className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+            <div className="grid gap-2">
+              <label htmlFor="contractops-link" className="text-sm font-medium">
+                Active Registry link
+              </label>
+              {links === undefined ? (
+                <Skeleton className="h-9 w-full" />
+              ) : links === null ? (
+                <p className="text-sm text-muted-foreground">
+                  Registry links could not be loaded. Existing tracked contracts remain available.
+                </p>
+              ) : activeLinks.length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  Add an active contract link in{" "}
+                  <Link className="underline" href={`/projects/${projectId}/contracts`}>
+                    Contracts
+                  </Link>{" "}
+                  before tracking.
+                </p>
+              ) : (
+                <NativeSelect
+                  id="contractops-link"
+                  value={effectiveLinkId ?? ""}
+                  onChange={(event) => setSelectedLinkId(event.target.value)}
+                  disabled={pending}
+                >
+                  {activeLinks.map((link) => (
+                    <NativeSelectOption key={link._id} value={link._id}>
+                      {link.contractId}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              )}
+            </div>
+            {activeLinks.length > 0 ? (
+              <Button type="button" onClick={handleTrack} disabled={pending || links === undefined}>
+                {pending ? "Working…" : "Track contract"}
+              </Button>
+            ) : null}
+          </CardContent>
+        </Card>
+      ) : null}
+      {feedback ? (
+        <p role="status" aria-live="polite" className="text-sm text-muted-foreground">
+          {feedback}
+        </p>
+      ) : null}
+
       {trackerPage.status === "LoadingFirstPage" ? (
         <ContractOpsLoadingState />
       ) : trackerPage.results.length === 0 ? (
@@ -314,7 +505,8 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
             <h2 className="text-lg font-semibold">No tracked contracts</h2>
           </CardHeader>
           <CardContent className="text-sm text-muted-foreground">
-            This project does not have any tracked contracts yet.
+            This project does not have any tracked contracts yet.{" "}
+            {canManage ? "Choose an active Registry link above to start tracking." : ""}
           </CardContent>
         </Card>
       ) : (
@@ -329,7 +521,15 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
             </p>
             <ul className="grid gap-3" aria-label="Tracked Testnet contracts">
               {trackerPage.results.map((tracker) => (
-                <ContractOpsTrackerCard key={tracker.trackerId} tracker={tracker} now={now} />
+                <ContractOpsTrackerCard
+                  key={tracker.trackerId}
+                  tracker={tracker}
+                  now={now}
+                  canManage={canManage}
+                  busy={pending}
+                  onRefresh={handleRefresh}
+                  onUntrack={handleUntrack}
+                />
               ))}
             </ul>
             {trackerPage.status === "CanLoadMore" || trackerPage.status === "LoadingMore" ? (

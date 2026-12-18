@@ -67,6 +67,106 @@ test.describe("ContractOps project route", () => {
       page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
     ).toHaveCount(2);
     await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Track contract" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /Refresh/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /Untrack contract/ })).toHaveCount(0);
+  });
+
+  test("lets editors track an active Registry link and reports a shared cooldown", async ({
+    page,
+  }) => {
+    await gotoContractOps(page, { session: "editor", projectId: "project-gas-owner" });
+    const selector = page.getByLabel("Active Registry link");
+    await expect(selector.locator("option")).toHaveCount(1);
+    await expect(selector.locator("option").first()).toHaveAttribute(
+      "value",
+      "project-contract-project-gas-owner-active",
+    );
+
+    await selector.focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+    const actionName = "contract_ops/action:startTracking";
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).filter((call) => call.functionName === actionName).length,
+      )
+      .toBe(1);
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).find((call) => call.functionName === actionName)?.args,
+      )
+      .toMatchObject({
+        projectId: "project-gas-owner",
+        projectContractId: "project-contract-project-gas-owner-active",
+      });
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, { status: "cooldown", retryAfterMs: 4_200 }),
+      actionName,
+    );
+    await expect(page.getByRole("status")).toContainText("Please wait 5 seconds");
+  });
+
+  test("allows owners to refresh and confirms untracking before removing the tracker", async ({
+    page,
+  }) => {
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const tracker = page
+      .getByRole("list", { name: "Tracked Testnet contracts" })
+      .getByRole("listitem")
+      .first();
+    await tracker.getByRole("button", { name: "Refresh" }).click();
+    const refreshName = "contract_ops/action:refresh";
+    await expect
+      .poll(async () =>
+        (await fixtureCalls(page)).some((call) => call.functionName === refreshName),
+      )
+      .toBe(true);
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).find((call) => call.functionName === refreshName)?.args,
+      )
+      .toMatchObject({
+        projectId: "project-gas-owner",
+        trackerId: "tracker-project-gas-owner-0",
+      });
+    await page.evaluate(
+      (name) =>
+        window.__veloGasE2E?.resolveNext(name, {
+          status: "refreshed",
+          trackerId: "tracker-project-gas-owner-0",
+        }),
+      refreshName,
+    );
+    await expect(page.getByRole("status")).toContainText("Refresh attempt completed");
+
+    await tracker.getByRole("button", { name: /Untrack contract/ }).click();
+    const dialog = page.getByRole("alertdialog");
+    await expect(dialog).toContainText("official Registry link remains active");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByRole("button", { name: /Untrack contract/ })).toHaveCount(20);
+    await tracker.getByRole("button", { name: /Untrack contract/ }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Untrack contract" }).click();
+    const mutationName = "contract_ops/mutation:stopTracking";
+    await expect
+      .poll(async () =>
+        (await fixtureCalls(page)).some((call) => call.functionName === mutationName),
+      )
+      .toBe(true);
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).find((call) => call.functionName === mutationName)?.args,
+      )
+      .toMatchObject({
+        projectId: "project-gas-owner",
+        trackerId: "tracker-project-gas-owner-0",
+      });
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name, null), mutationName);
+    await expect(page.getByRole("status")).toContainText("official Registry link remains active");
   });
 
   test("shows separate TTL observations and marks them stale without another read", async ({

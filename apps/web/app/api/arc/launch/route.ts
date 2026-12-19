@@ -33,26 +33,29 @@ function launchConfiguration() {
   const secret = process.env.VELO_ARC_TICKET_SECRET;
   const arcUrlValue = process.env.VELO_ARC_URL;
   const closesAtValue = process.env.VELO_ARC_EVENT_CLOSES_AT;
-  if (!secret || Buffer.byteLength(secret) < 32 || !arcUrlValue || !closesAtValue) return null;
-
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(closesAtValue)) {
-    return null;
-  }
-  const eventClosesAt = Date.parse(closesAtValue);
-  if (!Number.isSafeInteger(eventClosesAt) || eventClosesAt <= Date.now()) return null;
-
-  let arcUrl: URL;
-  try {
-    arcUrl = new URL(arcUrlValue);
-  } catch {
-    return null;
+  if (!secret || Buffer.byteLength(secret) < 32) {
+    return { error: "VELO_ARC_TICKET_SECRET must be at least 32 bytes" } as const;
   }
   if (
-    arcUrl.protocol !== "https:" &&
-    !(arcUrl.protocol === "http:" && arcUrl.hostname === "localhost")
-  )
-    return null;
-  return { secret, arcUrl, eventClosesAt };
+    !closesAtValue ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(closesAtValue)
+  ) {
+    return { error: "VELO_ARC_EVENT_CLOSES_AT must be an RFC3339 timestamp" } as const;
+  }
+  const eventClosesAt = Date.parse(closesAtValue);
+  if (!Number.isSafeInteger(eventClosesAt)) {
+    return { error: "VELO_ARC_EVENT_CLOSES_AT must be an RFC3339 timestamp" } as const;
+  }
+
+  const arcUrl = arcUrlValue ? URL.parse(arcUrlValue) : null;
+  if (
+    !arcUrl ||
+    (arcUrl.protocol !== "https:" &&
+      !(arcUrl.protocol === "http:" && arcUrl.hostname === "localhost"))
+  ) {
+    return { error: "VELO_ARC_URL must be an HTTPS URL or a localhost HTTP URL" } as const;
+  }
+  return { configuration: { secret, arcUrl, eventClosesAt } } as const;
 }
 
 function createLaunchTicket(payload: LaunchTicket, secret: string) {
@@ -76,11 +79,21 @@ function walletAddressFromJwt(token: string) {
   }
 }
 
-export const POST = withRouteTelemetry("arc.launch", async (request) => {
+export const POST = withRouteTelemetry("arc.launch", async (request, telemetry) => {
   if (!env.NEXT_PUBLIC_VELO_ARC_ENABLED) return jsonError("Velo Arc is not enabled.", 404);
 
-  const configuration = launchConfiguration();
-  if (!configuration) return jsonError("Velo Arc launch is not configured for this event.", 503);
+  const launch = launchConfiguration();
+  if (launch.error) {
+    console.error("[arc.launch] invalid configuration", {
+      reason: launch.error,
+      requestId: telemetry.correlationId,
+    });
+    return jsonError("Velo Arc launch is not configured for this event.", 503);
+  }
+  const { configuration } = launch;
+  if (configuration.eventClosesAt <= Date.now()) {
+    return jsonError("This Velo Arc event has ended.", 503);
+  }
 
   const authorization = request.headers.get("authorization");
   if (!authorization?.startsWith("Bearer ")) return jsonError("Sign in to Velo first.", 401);

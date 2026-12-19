@@ -34,10 +34,6 @@ export const POST = withRouteTelemetry("ui.telemetry", async (request, telemetry
   if (!allowUiTelemetry(request)) {
     return Response.json({ error: "Telemetry rate limit exceeded." }, { status: 429 });
   }
-  const intakeSecret = process.env.VELO_UI_TELEMETRY_INTAKE_SECRET;
-  if (!intakeSecret) {
-    return Response.json({ error: "UI telemetry is unavailable." }, { status: 503 });
-  }
   const contentLength = Number(request.headers.get("content-length") ?? "0");
   if (contentLength > 2_048) {
     return Response.json({ error: "Telemetry payload is too large." }, { status: 413 });
@@ -56,6 +52,9 @@ export const POST = withRouteTelemetry("ui.telemetry", async (request, telemetry
   ) {
     return Response.json({ error: "Invalid telemetry payload." }, { status: 400 });
   }
+  const intakeSecret = process.env.VELO_UI_TELEMETRY_INTAKE_SECRET;
+  if (!intakeSecret) return new Response(null, { status: 204 });
+
   const intent = await convex.query(api.payment_intents.queries.getPaymentIntent, {
     paymentIntentId: body.paymentIntentId as never,
   });

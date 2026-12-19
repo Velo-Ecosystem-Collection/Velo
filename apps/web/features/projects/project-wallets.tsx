@@ -2,6 +2,7 @@
 
 import { env } from "@/core/config/env";
 import { useWallet } from "@/core/wallet/wallet-provider";
+import { VeloWalletsIntegrationPromptCard } from "@/features/docs/velo-wallets-integration-prompt-card";
 import {
   draftFromDocument,
   parseOriginLines,
@@ -244,6 +245,8 @@ export function ProjectWallets({ projectId }: { projectId: string }) {
             with a component or React provider.
           </p>
         </header>
+
+        <VeloWalletsIntegrationPromptCard />
 
         <div aria-live="polite">
           {feedback ? (

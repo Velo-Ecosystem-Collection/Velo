@@ -8,6 +8,7 @@ import type {
 } from "@/features/projects/gas-ui";
 
 export const GAS_E2E_STORAGE_KEY = "velo:e2e:gas-fixture";
+const checkoutFixtureExpiresAt = Date.now() + 30 * 60_000;
 
 export type GasFixtureSession =
   | "owner"
@@ -727,6 +728,26 @@ export class GasFixtureStore {
     const role = projectId ? session.roleByProject[projectId] : undefined;
 
     switch (functionName) {
+      case "payment_intents/queries:getPaymentIntent": {
+        if (
+          typeof args !== "object" ||
+          args === null ||
+          !("paymentIntentId" in args) ||
+          args.paymentIntentId !== "checkout-wallet-fixture"
+        )
+          return null;
+
+        return {
+          status: "created",
+          anchor: "in_house",
+          expiresAt: checkoutFixtureExpiresAt,
+          updatedAt: checkoutFixtureExpiresAt - 30 * 60_000,
+          receiverAddress: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+          merchantName: "Checkout Wallet Fixture",
+          amount: "10",
+          asset: "native",
+        };
+      }
       case "projects/query:listByOwner":
         return this.ownerProjectsFor(config.session).map((id) =>
           this.projectForSettingsFixture(id, config.session),
@@ -1187,6 +1208,8 @@ export class GasFixtureStore {
       "contract_events/query:listByProject",
       "webhook_endpoints/query:getSummary",
       "payment_intents/queries:getProjectStats",
+      "payment_intents/queries:getPaymentIntent",
+      "transactions/mutation:reportSubmitted",
       "gas/queries:getPolicy",
       "gas/queries:getRelayerAccount",
       "gas/queries:getProvisioningStatus",

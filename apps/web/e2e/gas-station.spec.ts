@@ -274,7 +274,7 @@ test.describe("integrated Gas Station simulated browser regressions", () => {
     await expect(gasLink).toBeVisible();
     await gasLink.click();
     await expect(page).toHaveURL(new RegExp(`${ownerProjectUrl}$`));
-    await expect(page.getByRole("heading", { name: "Gas Station" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Gas Station", exact: true })).toBeVisible();
     await expect(page.getByText("owner access", { exact: true })).toBeVisible();
     await expect(page.getByText("Owner Gas Project", { exact: true }).first()).toBeVisible();
 

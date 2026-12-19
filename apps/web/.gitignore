@@ -14,6 +14,7 @@
 # next.js
 /.next/
 /.next-gas-e2e/
+/.next-contractops-e2e/
 /out/
 
 # production

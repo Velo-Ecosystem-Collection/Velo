@@ -19,6 +19,12 @@ test("sidebar exposes the five Velo principles as navigation groups", () => {
   assert.match(sidebarSource, /title: "Build"[\s\S]*title: "Integration"/);
   assert.match(sidebarSource, /title: "Verify"[\s\S]*title: "Contracts"/);
   assert.match(sidebarSource, /title: "Observe"[\s\S]*title: "Events"/);
+  assert.match(sidebarSource, /title: "Events"[\s\S]*title: "ContractOps"/);
+  assert.match(
+    sidebarSource,
+    /title: "ContractOps"[\s\S]*url: `\$\{projectBaseUrl\}\/contractops`/,
+  );
+  assert.match(sidebarSource, /title: "ContractOps"[\s\S]*disabled: !activeProject/);
   assert.match(sidebarSource, /title: "Pay"[\s\S]*title: "Payments"/);
   assert.match(sidebarSource, /title: "Pay"[\s\S]*title: "Gas Station"/);
   assert.match(sidebarSource, /title: "Settle"[\s\S]*title: "Settlement"/);

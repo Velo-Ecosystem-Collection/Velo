@@ -7,6 +7,8 @@
     ".": "./src/index.ts",
     "./contract-arguments": "./src/contract-arguments.ts",
     "./contract-config": "./src/contract-config.ts",
+    "./contract-ops-ledger-keys": "./src/contract-ops-ledger-keys.ts",
+    "./contract-ops-rpc": "./src/contract-ops-rpc.ts",
     "./event-monitor": "./src/event-monitor.ts",
     "./fee-bump": "./src/fee-bump.ts",
     "./fee-bump-rpc": "./src/fee-bump-rpc.ts",
@@ -17,6 +19,7 @@
   },
   "scripts": {
     "lint:fix": "oxlint --fix . && oxfmt --write . && tsc --noEmit",
+    "smoke:contractops": "node --experimental-strip-types scripts/contract-ops-testnet-smoke.ts",
     "test": "node --experimental-strip-types --test src/*.test.ts"
   },
   "dependencies": {

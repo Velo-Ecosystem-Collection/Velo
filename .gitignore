@@ -185,6 +185,7 @@ docs/obsidian/
 # Track the scoped D4 delivery plan and its sanitized evidence package.
 # Keep all other Instawards material, including .velo-d3 artifacts, ignored.
 !docs/velo-gas-station.md
+!docs/contractops-testnet.md
 !docs/instawards/
 docs/instawards/*
 !docs/instawards/Velo-Instawards-Deliverable-4-Sprint-Plan.md

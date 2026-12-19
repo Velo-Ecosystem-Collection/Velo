@@ -1,0 +1,36 @@
+import { defineTable } from "convex/server";
+import { v } from "convex/values";
+
+export const contractOpsObservationValidator = v.object({
+  liveUntilLedgerSeq: v.number(),
+  observedLedger: v.number(),
+  observedAt: v.number(),
+  wasmHash: v.string(),
+});
+
+export const contractOpsAttemptOutcomeValidator = v.union(
+  v.literal("success"),
+  v.literal("instance_only"),
+  v.literal("code_only"),
+  v.literal("unavailable"),
+  v.literal("unsupported"),
+);
+
+const contractOpsTracker = defineTable({
+  projectId: v.id("projects"),
+  projectContractId: v.id("projectContracts"),
+  contractId: v.string(),
+  network: v.literal("testnet"),
+  latestAttempt: v.optional(
+    v.object({
+      outcome: contractOpsAttemptOutcomeValidator,
+      attemptedAt: v.number(),
+    }),
+  ),
+  lastGoodInstance: v.optional(contractOpsObservationValidator),
+  lastGoodCode: v.optional(contractOpsObservationValidator),
+  createdAt: v.number(),
+  updatedAt: v.number(),
+}).index("by_project_id_and_contract_id", ["projectId", "contractId"]);
+
+export default contractOpsTracker;

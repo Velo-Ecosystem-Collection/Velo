@@ -31,6 +31,9 @@ export type GasFixtureScenario =
   | "policy-read-error"
   | "activity-read-error"
   | "telemetry-read-error"
+  | "contractops-empty"
+  | "contractops-read-error"
+  | "contractops-lifecycle"
   | "balance-failure"
   | "balance-account-not-found"
   | "balance-cooldown";
@@ -97,6 +100,29 @@ type PaginationRecord = {
   visibleCount: number;
   nextCursor: string | null;
   initialCallId: number;
+};
+
+type ContractOpsFixtureTracker = {
+  trackerId: string;
+  projectContractId: string;
+  contractId: string;
+  network: "testnet";
+  latestAttempt?: {
+    outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported";
+    attemptedAt: number;
+  };
+  lastGoodInstance?: {
+    liveUntilLedgerSeq: number;
+    observedLedger: number;
+    observedAt: number;
+    wasmHash: string;
+  };
+  lastGoodCode?: {
+    liveUntilLedgerSeq: number;
+    observedLedger: number;
+    observedAt: number;
+    wasmHash: string;
+  };
 };
 
 const OWNER_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -391,6 +417,8 @@ export class GasFixtureStore {
     "not_configured";
   private generatedRelayerReady = false;
   private existingProjectManualRelayerReady = false;
+  private contractOpsLifecycleTrackers: ContractOpsFixtureTracker[] = [];
+  private contractOpsRefreshCount = 0;
   private connectionCount = 1;
   private isConnected = this.config.session !== "disconnected";
 
@@ -436,6 +464,8 @@ export class GasFixtureStore {
     this.existingProjectProvisioningState = "not_configured";
     this.generatedRelayerReady = false;
     this.existingProjectManualRelayerReady = false;
+    this.contractOpsLifecycleTrackers = [];
+    this.contractOpsRefreshCount = 0;
     this.queries.clear();
     this.pagination.clear();
     for (const call of this.calls) {
@@ -596,6 +626,34 @@ export class GasFixtureStore {
   ) {
     const key = this.queryKey(functionName, args);
     let page = this.pagination.get(key);
+    if (functionName === "contract_ops/query:listByProject") {
+      if (!page) {
+        const initialCallId = this.record("query", functionName, {
+          ...args,
+          paginationOpts: { numItems: initialNumItems, cursor: null, id: this.callId + 1 },
+        });
+        page = {
+          functionName,
+          args,
+          visibleCount: initialNumItems,
+          nextCursor: `cursor:${initialNumItems}`,
+          initialCallId,
+        };
+        this.pagination.set(key, page);
+      }
+      if (this.config.scenario === "contractops-read-error") {
+        throw new Error("fixture tracker provider failure");
+      }
+      const rows = this.contractOpsTrackersFor(args.projectId);
+      const visibleRows = rows.slice(0, page.visibleCount);
+      return {
+        results: visibleRows,
+        status:
+          page.visibleCount >= rows.length ? ("Exhausted" as const) : ("CanLoadMore" as const),
+        isLoading: false,
+        loadMore: (numItems: number) => this.loadMoreContractOps(key, numItems),
+      };
+    }
     if (!page) {
       const initialCallId = this.record("query", functionName, {
         ...args,
@@ -639,6 +697,26 @@ export class GasFixtureStore {
       page.visibleCount + numItems,
       this.logsFor(page.args.projectId).length,
     );
+    this.record("query", page.functionName, {
+      ...page.args,
+      paginationOpts: {
+        numItems,
+        cursor: page.nextCursor,
+        id: page.initialCallId,
+      },
+    });
+    page.visibleCount = nextVisibleCount;
+    page.nextCursor = `cursor:${nextVisibleCount}`;
+    this.notify();
+  }
+
+  private loadMoreContractOps(key: string, numItems: number) {
+    const page = this.pagination.get(key);
+    if (!page) return;
+    const projectId = page.args.projectId;
+    const trackerCount = this.contractOpsTrackersFor(projectId).length;
+    if (page.visibleCount >= trackerCount) return;
+    const nextVisibleCount = Math.min(page.visibleCount + numItems, trackerCount);
     this.record("query", page.functionName, {
       ...page.args,
       paginationOpts: {
@@ -781,7 +859,29 @@ export class GasFixtureStore {
           ? {
               ...this.projectForSettingsFixture(projectId, config.session),
               isOwner: role === "owner",
+              role,
             }
+          : null;
+      case "project_contracts/query:listByProject":
+        return projectId && role && !config.session.startsWith("settings-")
+          ? [
+              {
+                _id: `project-contract-${projectId}-active`,
+                projectId,
+                contractId: VALID_CONTRACT_ID,
+                status: "active",
+                createdAt: OBSERVED_AT,
+                updatedAt: OBSERVED_AT,
+              },
+              {
+                _id: `project-contract-${projectId}-pending`,
+                projectId,
+                contractId: SECOND_VALID_CONTRACT_ID,
+                status: "pending_add",
+                createdAt: OBSERVED_AT,
+                updatedAt: OBSERVED_AT,
+              },
+            ]
           : null;
       case "projects/query:listApiKeys":
         return clone(projectId ? this.apiKeys[projectId] : []);
@@ -968,7 +1068,82 @@ export class GasFixtureStore {
     }
   }
 
+  private contractOpsTrackersFor(projectId: GasFixtureProjectId): ContractOpsFixtureTracker[] {
+    if (this.config.scenario === "contractops-lifecycle") {
+      return clone(this.contractOpsLifecycleTrackers);
+    }
+    if (this.config.scenario === "contractops-empty") return [];
+    return Array.from({ length: projectId === "project-gas-owner" ? 25 : 2 }, (_, index) => ({
+      trackerId: `tracker-${projectId}-${index}`,
+      projectContractId: `project-contract-${projectId}-${index}`,
+      contractId: index % 2 === 0 ? VALID_CONTRACT_ID : SECOND_VALID_CONTRACT_ID,
+      network: "testnet" as const,
+      latestAttempt: { outcome: "success" as const, attemptedAt: OBSERVED_AT },
+      lastGoodInstance: {
+        liveUntilLedgerSeq: 1_010_000 + index,
+        observedLedger: 1_000_000 + index,
+        observedAt: OBSERVED_AT,
+        wasmHash: INNER_HASH,
+      },
+      lastGoodCode: {
+        liveUntilLedgerSeq: 1_020_000 + index,
+        observedLedger: 1_000_000 + index,
+        observedAt: OBSERVED_AT,
+        wasmHash: INNER_HASH,
+      },
+    }));
+  }
+
   private defaultCompletion(call: GasFixtureCall): unknown {
+    if (call.functionName === "contract_ops/action:startTracking") {
+      const tracker: ContractOpsFixtureTracker = {
+        trackerId: "tracker-contractops-lifecycle",
+        projectContractId: "project-contract-project-gas-owner-active",
+        contractId: VALID_CONTRACT_ID,
+        network: "testnet",
+        latestAttempt: { outcome: "success", attemptedAt: Date.now() },
+        lastGoodInstance: {
+          liveUntilLedgerSeq: 1_010_000,
+          observedLedger: 1_000_000,
+          observedAt: Date.now(),
+          wasmHash: INNER_HASH,
+        },
+        lastGoodCode: {
+          liveUntilLedgerSeq: 1_020_000,
+          observedLedger: 1_000_000,
+          observedAt: Date.now(),
+          wasmHash: INNER_HASH,
+        },
+      };
+      this.contractOpsLifecycleTrackers = [tracker];
+      this.notify();
+      return { status: "tracked", trackerId: tracker.trackerId };
+    }
+    if (call.functionName === "contract_ops/action:refresh") {
+      const tracker = this.contractOpsLifecycleTrackers[0];
+      if (tracker) {
+        const attemptedAt = Date.now();
+        if (this.contractOpsRefreshCount === 0) {
+          tracker.latestAttempt = { outcome: "instance_only", attemptedAt };
+          tracker.lastGoodInstance = {
+            liveUntilLedgerSeq: 1_011_000,
+            observedLedger: 1_001_000,
+            observedAt: attemptedAt,
+            wasmHash: INNER_HASH,
+          };
+        } else {
+          tracker.latestAttempt = { outcome: "unavailable", attemptedAt };
+        }
+        this.contractOpsRefreshCount += 1;
+        this.notify();
+        return { status: "refreshed", trackerId: tracker.trackerId };
+      }
+    }
+    if (call.functionName === "contract_ops/mutation:stopTracking") {
+      this.contractOpsLifecycleTrackers = [];
+      this.notify();
+      return null;
+    }
     if (call.functionName === "playground_projects/mutations:upsertMember") {
       const args = call.args as {
         projectId: GasFixtureProjectId;
@@ -1203,6 +1378,10 @@ export class GasFixtureStore {
       "playground_projects/queries:getMyAccess",
       "playground_projects/queries:listMembers",
       "projects/query:getById",
+      "contract_ops/query:listByProject",
+      "contract_ops/action:startTracking",
+      "contract_ops/action:refresh",
+      "contract_ops/mutation:stopTracking",
       "projects/query:listApiKeys",
       "project_contracts/query:listByProject",
       "contract_events/query:listByProject",

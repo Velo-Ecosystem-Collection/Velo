@@ -19,6 +19,7 @@
   },
   "scripts": {
     "lint:fix": "oxlint --fix . && oxfmt --write . && tsc --noEmit",
+    "smoke:contractops": "node --experimental-strip-types scripts/contract-ops-testnet-smoke.ts",
     "test": "node --experimental-strip-types --test src/*.test.ts"
   },
   "dependencies": {

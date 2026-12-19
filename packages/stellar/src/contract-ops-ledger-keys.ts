@@ -7,6 +7,17 @@ export type ContractInstanceExecutable =
   | { kind: "unsupported" }
   | { kind: "unavailable" };
 
+/** Derive the ledger key for a WASM code hash discovered from an instance entry. */
+export function deriveContractCodeKey(wasmHash: string): xdr.LedgerKey {
+  if (!/^[0-9a-f]{64}$/i.test(wasmHash)) {
+    throw new Error("Invalid WASM hash");
+  }
+
+  return xdr.LedgerKey.contractCode(
+    new xdr.LedgerKeyContractCode({ hash: Buffer.from(wasmHash, "hex") }),
+  );
+}
+
 /** Derive the persistent ledger key for a checksum-valid Soroban contract ID. */
 export function deriveContractInstanceKey(contractId: string): xdr.LedgerKey {
   const normalizedContractId = assertValidContractId(contractId);
@@ -53,10 +64,11 @@ export function decodeContractInstanceExecutable(
       return { kind: "unavailable" };
     }
 
+    const normalizedWasmHash = wasmHash.toString("hex");
     return {
       kind: "wasm",
-      wasmHash: wasmHash.toString("hex"),
-      codeKey: xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: wasmHash })),
+      wasmHash: normalizedWasmHash,
+      codeKey: deriveContractCodeKey(normalizedWasmHash),
     };
   } catch {
     return { kind: "unavailable" };

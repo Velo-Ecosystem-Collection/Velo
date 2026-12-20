@@ -60,9 +60,57 @@ A direct paired RPC sample for the manifest’s `hello` contract at **2026-12-19
 
 The TTL reader reported `outcome: unavailable` and `verifiedWasmInstance: true`. The fixture is confirmed as WASM, but neither entry supplies a usable TTL. These readings do not qualify a hosted dashboard demo. Run the smoke command again with a live replacement if these fixtures have expired or Testnet has reset.
 
+## D1 verification run — 2026-12-19
+
+The following focused local suites passed on the D1 branch:
+
+| Area | Command (run from the listed package directory) | Result |
+| --- | --- | --- |
+| Convex backend | `cd packages/backend && ./node_modules/.bin/vitest run convex/tests/contract_ops` | 4 files, 25 tests passed |
+| Stellar reader and smoke utility | `cd packages/stellar && node --experimental-strip-types --test src/contract-ops-*.test.ts` | 29 tests passed |
+| Web status and navigation | `cd apps/web && node --experimental-strip-types --test features/projects/contract-ops-observations.test.ts features/projects/sidebar-navigation.test.ts` | 8 tests passed |
+| ContractOps browser flow | `cd apps/web && ./node_modules/.bin/playwright test --config=playwright.contractops.config.ts` | 11 tests passed |
+
+**Total: 73 tests passed, 0 failed.** The browser suite starts a local Next.js server and uses the repository's simulated ContractOps fixtures (`VELO_CONTRACTOPS_E2E_FIXTURES=1`). It verifies the project route and interaction flow; it is not a live Testnet dashboard demonstration.
+
+The read-only smoke reader was also run against the five manifest fixtures above and three additional public contract IDs on 2026-12-19. All eight returned `outcome: unavailable` with an empty `entries` object:
+
+| Contract ID | Result |
+| --- | --- |
+| `CCTVBDL3OUNZXS2F6KUNPG4RGCKMI3F57SQ7YHFLG6TIK4NKDEDKMAG3` | Unavailable; no usable entries |
+| `CBYINBKV52V5J7FQGLFQHFPNWKGW3ACXASGEKWCFNCMLEESOKBACZ5NY` | Unavailable; no usable entries |
+| `CBTYOCIVGJ2QGREMT6OXVBSGWGJASPNEXJORM34IPS2PBBRLQLXZNTHY` | Unavailable; no usable entries |
+| `CDE5XAK4N5JCGWNPGCXPEWV4VWBAPT2J7RTHLPNUFD6N5PURJCDYVLYK` | Unavailable; no usable entries |
+| `CDT3DBQMKRMWDOOXODNYD6ZP27LEZS5JMN2FMSL5OYXVDJJVI34U2TSQ` | Unavailable; no usable entries |
+| `CCFQFAVBDLBR2XH74LYG7DPTRHE4IIUDCYFTSOSM2T6HSHP5KSM7HYLH` | Unavailable; no usable entries |
+| `CDVSGPL3HFBGJ6ZEYQUAVE3OH3XE2ZE5ZT2GWPA3LKOYVD4UBPQJ2VHB` | Unavailable; no usable entries |
+| `CAZDIM6GMNYMY7FRY3LOZQ5IOXM3QE55GHMHNOYKNXI52ATE5JZ3QSZL` | Unavailable; no usable entries |
+
+**Acceptance result:** the local automated-test criterion is demonstrated, and a live CLI smoke sample is now available below. The candidate has not yet been tracked from an active Velo Registry link or shown in a hosted ContractOps dashboard. Hosted reviewer access and matching deployment evidence are also outstanding, so D1 remains pending overall.
+
+The user-provided contract `CC33ZSM7OC3ZGIGWQ7ZRSTEI5XNQJXR42Q67SZ5UAIXPPG5O3TAE4NRY` was checked separately on 2026-12-19. The smoke command returned `exitCode: 1`, `outcome: unavailable`, and no usable entries. A direct reader call returned `ok: true`, `verifiedWasmInstance: true`, but no instance or code TTL observations. A raw read confirmed the WASM instance and linked code entry while both TTLs were zero at observed ledger `6,327,932`; both were last modified at ledger `4,808,309`.
+
+| Entry | Ledger key | `liveUntilLedgerSeq` | Last modified ledger |
+| --- | --- | ---: | ---: |
+| Instance | `AAAABgAAAAG3vMmfcLeTINaH8xlMiO3bBN481D35Z7QCLvebrtzATgAAABQAAAAB` | `0` | 4,808,309 |
+| WASM code | `AAAAB4Rse1brLq/tW/RDKc2nsAzChLqViB3LRYDDiQiuk0sI` | `0` | 4,808,309 |
+
+Because `liveUntilLedgerSeq` is below the observed ledger for both entries, this fixture is expired and does not qualify for D1. Use a fresh or still-live Testnet WASM deployment with both TTLs ahead of the observed ledger. D1 does not restore archived entries or extend TTL.
+
+## User-provided live candidate smoke sample — 2026-12-19
+
+The user provided contract `CDVIKFJMGUXS4YBUBNN2WDRVHMNSS67GNG6XRXUQK522HJMSB23KI7U7`. The smoke reader returned `outcome: success` and `exitCode: 0` at observed ledger `6,328,014`:
+
+| Entry | Ledger key | `liveUntilLedgerSeq` | Observed ledger | Remaining ledgers | Observed at (UTC) |
+| --- | --- | ---: | ---: | ---: | --- |
+| Instance | `AAAABgAAAAHqhRUsNS8uYDQLW6sONTsbKXvmab143pBXdaOlkg62pAAAABQAAAAB` | 6,448,966 | 6,328,014 | 120,952 | 2026-12-19T07:02:09.515Z |
+| WASM code | `AAAABwys9bS13WnmCLxNHJn4mUpvvPF0eHd4vgVZzJKBYsXA` | 6,434,735 | 6,328,014 | 106,721 | 2026-12-19T07:02:09.515Z |
+
+This confirms a live pair through the CLI reader. It remains a **candidate fixture** until an owner or editor tracks it through an active project Registry link and the hosted dashboard displays the same live readings for reviewer access.
+
 ## D1 reviewer handoff
 
-Hosted qualification remains pending. At the time of this guide, no hosted demo project with a live fixture has been supplied, and GitHub has no matching public D1 pull request or CI run for the feature branch. The current local branch is `instawards/contractops-ttl/week-1`.
+Hosted qualification remains pending. A live CLI sample is recorded above, but no hosted project has yet shown that fixture in ContractOps for reviewer access, and GitHub has no matching public D1 pull request or CI run for the feature branch. The current local branch is `instawards/contractops-ttl/week-1`.
 
 Before marking D1 complete, attach the following to the public D1 pull request:
 

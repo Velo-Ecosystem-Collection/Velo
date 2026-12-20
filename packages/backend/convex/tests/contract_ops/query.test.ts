@@ -141,6 +141,7 @@ test("owners, editors, and viewers can read only their project's tracker project
     ]);
     expect(result.page[0]).not.toHaveProperty("projectId");
     expect(result.page[0]).not.toHaveProperty("createdAt");
+    expect(result.page[0]).not.toHaveProperty("nextCheckAt");
   }
 
   const outsider = asWallet(t, Keypair.random().publicKey());

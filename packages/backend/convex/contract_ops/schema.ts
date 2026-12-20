@@ -36,6 +36,9 @@ const contractOpsTracker = defineTable({
   lastGoodCode: v.optional(contractOpsObservationValidator),
   createdAt: v.number(),
   updatedAt: v.number(),
-}).index("by_project_id_and_contract_id", ["projectId", "contractId"]);
+  nextCheckAt: v.optional(v.number()),
+})
+  .index("by_project_id_and_contract_id", ["projectId", "contractId"])
+  .index("by_next_check_at", ["nextCheckAt"]);
 
 export default contractOpsTracker;

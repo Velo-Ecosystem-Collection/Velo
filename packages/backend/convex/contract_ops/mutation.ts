@@ -6,6 +6,7 @@ import { requireProjectRole } from "../playground_projects/helpers";
 import { contractOpsWarningSettingsValidator } from "./schema";
 
 const MAX_WARNING_THRESHOLD_LEDGERS = 1_000_000;
+const INITIAL_CHECK_DELAY_MS = 120_000;
 
 export const updateWarningSettings = mutation({
   args: {
@@ -82,6 +83,7 @@ export const startTracking = internalMutation({
     }
 
     const now = Date.now();
+    const nextCheckAt = now + INITIAL_CHECK_DELAY_MS;
     return await ctx.db.insert("contractOpsTrackers", {
       projectId: args.projectId,
       projectContractId: projectContract._id,
@@ -89,6 +91,7 @@ export const startTracking = internalMutation({
       network: "testnet",
       createdAt: now,
       updatedAt: now,
+      nextCheckAt,
     });
   },
 });

@@ -11,6 +11,7 @@ import { contractOpsAttemptOutcomeValidator, contractOpsObservationValidator } f
 
 const REFRESH_COOLDOWN_MS = 30_000;
 const REFRESH_MAX_AGE_MS = 20_000;
+const INITIAL_CHECK_DELAY_MS = 120_000;
 
 const claimResultValidator = v.union(
   v.object({
@@ -238,6 +239,7 @@ export const completeStart = internalMutation({
   handler: async (ctx, args) => {
     const target = await validateCompletionTarget(ctx, args);
     if (!target) return { status: "stale" as const };
+    const now = Date.now();
     const trackerId = await ctx.db.insert("contractOpsTrackers", {
       projectId: args.projectId,
       projectContractId: args.projectContractId,
@@ -247,7 +249,8 @@ export const completeStart = internalMutation({
       ...(args.instance ? { lastGoodInstance: args.instance } : {}),
       ...(args.code ? { lastGoodCode: args.code } : {}),
       createdAt: args.claimedAt,
-      updatedAt: Date.now(),
+      updatedAt: now,
+      nextCheckAt: now + INITIAL_CHECK_DELAY_MS,
     });
     return { status: "completed" as const, trackerId };
   },

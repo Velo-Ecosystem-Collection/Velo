@@ -102,6 +102,7 @@ test("owners and editors can start tracking an active project contract", async (
     createdAt: expect.any(Number),
     updatedAt: expect.any(Number),
   });
+  expect(tracker?.nextCheckAt).toBe((tracker?.updatedAt ?? 0) + 120_000);
   expect(tracker?.latestAttempt).toBeUndefined();
 });
 
@@ -151,6 +152,7 @@ test("retry returns the existing tracker without changing observations or timest
         },
         createdAt: NOW,
         updatedAt: NOW + 10,
+        nextCheckAt: NOW + 120_000,
       }),
   );
 
@@ -165,6 +167,7 @@ test("retry returns the existing tracker without changing observations or timest
 
   expect(returnedId).toBe(trackerId);
   expect(tracker?.updatedAt).toBe(NOW + 10);
+  expect(tracker?.nextCheckAt).toBe(NOW + 120_000);
   expect(tracker?.latestAttempt).toEqual({ outcome: "unavailable", attemptedAt: NOW + 10 });
   expect(tracker?.lastGoodInstance?.liveUntilLedgerSeq).toBe(120);
 });

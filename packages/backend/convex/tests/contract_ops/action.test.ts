@@ -87,6 +87,7 @@ test("tracking seeds paired observations and repeat tracking avoids another RPC"
   const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", started.trackerId));
   expect(tracker?.lastGoodInstance?.observedLedger).toBe(200);
   expect(tracker?.lastGoodCode?.wasmHash).toBe("a".repeat(64));
+  expect(tracker?.nextCheckAt).toBe((tracker?.updatedAt ?? 0) + 120_000);
 });
 
 test("confirmed WASM without a valid TTL can be tracked, while unsupported instances cannot", async () => {
@@ -102,6 +103,7 @@ test("confirmed WASM without a valid TTL can be tracked, while unsupported insta
     );
     expect(tracker?.latestAttempt?.outcome).toBe("unavailable");
     expect(tracker?.lastGoodInstance).toBeUndefined();
+    expect(tracker?.nextCheckAt).toBe((tracker?.updatedAt ?? 0) + 120_000);
   }
 
   const other = await createTarget(t);
@@ -278,6 +280,14 @@ test("cooldown is shared across operators and a late refresh cannot restore an u
     projectId: target.projectId,
     trackerId,
   });
+  const dueTrackers = await t.run(
+    async (ctx) =>
+      await ctx.db
+        .query("contractOpsTrackers")
+        .withIndex("by_next_check_at", (q) => q.gt("nextCheckAt", undefined))
+        .take(10),
+  );
+  expect(dueTrackers).toHaveLength(0);
   releaseReading?.({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
   expect(await pending).toEqual({ status: "stale" });
   expect(await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId))).toBeNull();

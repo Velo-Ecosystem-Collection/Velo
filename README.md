@@ -5,11 +5,13 @@
   <img src="apps/web/public/velo-logo-light.png" alt="Velo logo" width="160" />
 </picture>
 
+# Velo
+
 ### Application operations layer for Stellar
 
 **Build on Stellar. Operate with Velo.**
 
-Velo connects the workflows teams use to build, verify, observe, pay, and settle—without stitching the surrounding application infrastructure together from scratch.
+Velo connects the workflows teams use to build, verify, observe, pay, and settle on Stellar, so they can focus on their applications without assembling the supporting infrastructure from scratch. Its Testnet dashboard and SDK help teams register projects, publish official contract addresses, inspect Soroban activity, sponsor transaction fees, and accept payments through hosted checkout with ledger verification and signed webhooks.
 
 ![Status](https://img.shields.io/badge/Status-Testnet_Alpha-18181b?style=flat-square)
 ![Stellar](https://img.shields.io/badge/Stellar-Soroban-7d00ff?style=flat-square&logo=stellar&logoColor=white)
@@ -19,7 +21,9 @@ Velo connects the workflows teams use to build, verify, observe, pay, and settle
 ![Rust](https://img.shields.io/badge/Rust-Soroban-dea584?style=flat-square&logo=rust&logoColor=black)
 ![License](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)
 
-[Open Velo](https://www.velo-build.dev) · [Try the Velo Pay demo](https://pay-demo.velo-build.dev) · [Watch Velo Demo](https://drive.google.com/file/d/107x4hT5K62JJQgdY86fTTpYWtwDVUQF0/view?usp=drive_link) · [Platform guide](docs/velo-master-context.md) · [Velo Pay guide](docs/velo-pay-checkout.md) · [SDK](packages/velo-sdk/README.md) · [Deploy contracts](#-deploy-smart-contracts) · [Run locally](#-run-velo-locally)
+[Open Velo](https://www.velo-build.dev) · [Run locally](#run-velo-locally) · [Hackathon walkthrough](#build-your-bridge-hackathon) · [Stellar tools](#how-velo-uses-stellar) · [SDK](packages/velo-sdk/README.md)
+
+[Try the Velo Pay demo](https://pay-demo.velo-build.dev) · [Watch the Velo demo](https://drive.google.com/file/d/107x4hT5K62JJQgdY86fTTpYWtwDVUQF0/view?usp=drive_link) · [Deploy contracts](#-deploy-smart-contracts)
 
 </div>
 
@@ -27,6 +31,21 @@ Velo connects the workflows teams use to build, verify, observe, pay, and settle
 > **Velo is alpha software for Stellar Testnet.** In-house Stellar checkout, ledger verification, and merchant webhooks are implemented, with live end-to-end qualification still in progress. Integration with a new Philippine payment provider is underway; settlement is not available yet.
 
 ---
+
+## Build Your Bridge Hackathon
+
+The demo pairs passkey onboarding with an on-chain price quote in Gas Station. Builders can create a smart account without a seed phrase and see the approximate USD value of their project’s daily XLM sponsorship cap.
+
+| Ecosystem tool | What Velo uses it for |
+| --- | --- |
+| **Passkey Kit / Smart Wallets** | Stellar’s `smart-account-kit` creates and reconnects WebAuthn smart accounts on Testnet. Velo authenticates them with SEP-45 and uses passkeys to authorize supported Soroban operations such as project registration. [Smart-account integration](apps/web/core/stellar/smart-account-kit.ts) · [SEP-45 contract](contracts/web_auth/README.md) |
+| **Reflector** | Gas Station reads the Reflector XLM/USD oracle through a Soroban RPC simulation. The Activity tab shows a USD estimate and the quote’s UTC timestamp beside the daily cap. Sponsorship accounting uses the exact XLM cap. [Oracle endpoint](apps/web/app/api/gas/xlm-usd/route.ts) · [Gas Station UI](apps/web/features/projects/gas-telemetry.tsx) |
+
+1. Open a running Velo instance from this branch in a browser that supports passkeys. Select **Continue with Passkey** to create or reconnect a Testnet smart account.
+2. Open a project with a Gas Station daily cap configured, then go to **Gas Station → Activity → Daily cap**.
+3. Look for the XLM amount, its approximate USD value, and the Reflector quote timestamp. If the quote is stale or unavailable, the card shows the XLM cap alone.
+
+For a local walkthrough with a simulated quote, use the [Gas Station browser demo](#gas-station-browser-demo).
 
 ## 📱 Velo on Mobile
 
@@ -156,22 +175,17 @@ Start with Velo Pay, then use the wider platform as your Stellar application gro
   integrations.
 - **Track Velo credits and top-ups** through policy-gated billing controls; Mainnet enforcement remains gated.
 
-## 🌐 How Velo Uses Stellar
+## How Velo Uses Stellar
 
-Velo uses Stellar as the authorization, payment, and settlement-verification layer beneath its
-Testnet operating loop.
+| Stellar tool | How Velo uses it |
+| --- | --- |
+| **Stellar Wallets Kit and SEP-10** | Connects classic wallets and verifies wallet ownership with a signed SEP-10 challenge before Velo issues a session. |
+| **Stellar SDK and Horizon** | Build, submit, and inspect classic Stellar transactions for checkout in native XLM and issued assets. |
+| **Stellar RPC and Soroban** | Load contract specs, simulate calls in Playground, monitor contract events, and verify ledger results. |
+| **Soroban SDK** | Implements VeloRegistry, VeloPayAccess, and the SEP-45 web-auth contract in Rust. |
+| **Stellar FeeBump transactions** | Let Gas Station sponsor eligible Testnet transactions under a project’s fee cap and contract allowlist. |
 
-| Stellar capability                  | How Velo uses it today                                                                                                                                                                                                            |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Wallets and signatures**          | Stellar Wallets Kit connects supported wallets and signs transactions. Dashboard login requests a Velo JWT for the connected address after checking its Stellar key format; it does not independently prove address ownership. SEP-10 authentication remains on the roadmap. |
-| **Passkey smart accounts**          | `smart-account-kit` powers seedless Testnet smart-account login and passkey authorization for supported Velo operations.                                                                                                                                                     |
-| **Classic transactions and assets** | `@stellar/stellar-sdk` and Horizon prepare and submit checkout transactions, inspect accounts and trustlines, and support native XLM and issued-asset payment flows.                                                              |
-| **Stellar RPC and ledger data**     | Backend workers verify submitted transactions, reconcile pending payments, debug transaction results, poll supported Soroban contract events, and power Playground simulation.                                                |
-| **Testnet fee sponsorship**         | Managed relayers submit eligible FeeBump transactions under project limits and contract allowlists. Owners control funding and activation; the signing key stays on the server.                                                  |
-| **Reflector price oracle**          | Gas Station reads the Testnet XLM/USD quote for an informational USD estimate of the project’s daily XLM sponsorship cap. The quote does not affect fee sponsorship or cap accounting.                                                                                        |
-| **Soroban contracts**               | `VeloRegistry` records project identity and official contract references. `VeloPayAccess` reads Registry state to control payment activation and checkout credits. Playground supports Testnet invocation and Mainnet simulation. |
-| **Ledger-verified payments**        | A browser submission never marks a PaymentIntent as paid. The backend checks the transaction against the intended source, destination, asset, and amount before updating state and scheduling `payment.succeeded`.                |
-| **Provider settlement**             | Integration with a new Philippine payment provider is underway but unavailable. Historical provider and settlement records remain readable.                                                                                     |
+See the [hackathon integrations](#build-your-bridge-hackathon) for the passkey SDK, SEP-45, and Reflector.
 
 ## 💡 Innovation and Differentiation
 
@@ -270,93 +284,90 @@ contract-specific READMEs together.
 - **Settlement:** Integration with a new Philippine payment provider is underway; the Settlement route remains unavailable until it is ready.
 - **Tooling:** pnpm workspaces, Turborepo, oxlint, oxfmt, Husky, and GitHub Actions.
 
-## 🚀 Run Velo Locally
+## Run Velo Locally
 
 ### Prerequisites
 
-- Node.js `>=22` (`smart-account-kit` requires Node.js 22 or newer).
-- pnpm `10.25.0` or compatible.
-- A Convex project.
-- Rust and the Stellar CLI for smart-contract work.
-- A funded Stellar Testnet wallet for live payment flows.
+- Node.js 22 or newer and pnpm `11.24.0`, as pinned in [package.json](package.json).
+- A Convex development deployment for live dashboard use. The browser demo below uses fixtures.
+- A supported Stellar Testnet wallet or a browser with passkey support for live sign-in. Live payments and other transactions that pay fees require Testnet XLM.
 
 ### 1. Install the workspace
 
-From the repository root:
+From the repository root, install dependencies and copy the web environment template. If you already have `apps/web/.env.local`, use your existing file.
 
 ```bash
 pnpm install
+cp -n apps/web/.env.example apps/web/.env.local
 ```
 
-### 2. Configure the web environment
+### 2. Connect a Convex development deployment
 
-Create `apps/web/.env.local` with the core application values:
+In `apps/web/.env.local`, set `NEXT_PUBLIC_CONVEX_URL` to your development deployment URL and use the following local settings. The contract IDs match the [Testnet deployment manifest](deployments/testnet.json).
 
-```bash
-NEXT_PUBLIC_CONVEX_URL=<convex_deployment_url>
+```dotenv
+NEXT_PUBLIC_CONVEX_URL=https://your-deployment.convex.cloud
 NEXT_PUBLIC_APP_URL=http://localhost:3000
 NEXT_PUBLIC_STELLAR_NETWORK=testnet
 NEXT_PUBLIC_STELLAR_RPC_URL=https://soroban-testnet.stellar.org
 NEXT_PUBLIC_VELO_REGISTRY_CONTRACT_ID=CDIWR3WQ7DKQORRRAZOTWFQ2AOZZOFFNA3CUTL5CJPL4JVZ2GMF27V37
 NEXT_PUBLIC_VELO_PAY_ACCESS_CONTRACT_ID=CAXMXAWM7QSW57TE3MG2DQI6ZG4UQPYK3VGPMF5K7XO5ASEEJ7IXL7RH
+VELO_AUTH_ISSUER=http://localhost:3000
 ```
 
-Authentication, backend, and hosted deployment require additional server-side configuration. See the [full environment reference](docs/velo-master-context.md#environment-variables) and [demo setup guide](docs/demo-setup.md).
-
-#### Optional WalletConnect login
-
-Create a project in the [Reown dashboard](https://dashboard.reown.com/), configure its
-allowed origins for your local and hosted Velo URLs, and set
-`NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID` in the web environment. This is a public
-WalletConnect relay project identifier, not a private API key. Set
-`NEXT_PUBLIC_APP_URL` to the actual app origin so the wallet sees matching Velo
-metadata. For phone testing over Wi-Fi, add the exact LAN origin, such as
-`http://192.168.1.20:3000`, to the project's allowed origins; localhost does not
-cover a LAN IP, and scheme, host, and port must match. See the [Reown relay
-origin rules](https://docs.reown.com/walletkit/ios/cloud/relay).
-
-The signed login JWT must use the same issuer as Convex. Set `VELO_AUTH_ISSUER`
-to that value in both the web server and Convex environment. If unset, Velo uses
-`NEXT_PUBLIC_APP_URL`. Convex Cloud must receive `VELO_AUTH_JWKS` through an
-HTTPS URL or a `data:` URI; it cannot fetch a JWKS from a phone's local network.
-Restart development or rebuild/redeploy the web app after changing these values.
-
-Wallet login now signs a short-lived SEP-10 challenge before creating a session.
-Run `pnpm --filter @repo/backend dev` against the same Convex deployment named by
-`NEXT_PUBLIC_CONVEX_URL` so it receives the challenge table, mutations, and
-`velo-web-v2` auth configuration. Web and Convex changes must be deployed
-together. If challenge setup returns 503, use its safe failure message to check
-server signing configuration, Convex issuer/auth configuration, the deployed
-challenge functions, or backend availability.
-
-When configured, Velo's wallet selector includes WalletConnect for Stellar
-Testnet. Without it, the existing wallet options remain available. Login uses
-the Testnet address returned by the connected wallet to request a Velo-issued
-JWT after the wallet signs a SEP-10 challenge. The challenge is not submitted
-to Stellar and incurs no network fee. This integration applies to Velo login/sign-up;
-it does not enable WalletConnect in the Velo Wallets widget.
-See the [Stellar Wallets Kit module documentation](https://stellarwalletskit.dev/wallets/wallet-connect.html).
-
-Run `pnpm --filter web test:e2e:wallet-auth` for simulated Chromium authentication
-tests. Before enabling a deployment, qualify Freighter mobile with desktop QR
-pairing and mobile handoff: sign-up, returning login, rejected signing, cancellation,
-disconnect, reload/reconnect, and Testnet selection. Also check Freighter extension
-login. Automated fixtures do not establish real-device compatibility; that live
-acceptance remains unverified.
-
-### 3. Start the development workspace
+For a new local setup, generate an ES256 signing key. This command replaces the blank template value in `apps/web/.env.local`. Keep that key local to the web server.
 
 ```bash
-pnpm dev
+node --input-type=module <<'NODE'
+import { generateKeyPairSync } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+
+const path = "apps/web/.env.local";
+const env = readFileSync(path, "utf8");
+if (!/^VELO_AUTH_JWT_PRIVATE_KEY_PEM=$/m.test(env)) {
+  throw new Error("Expected an empty VELO_AUTH_JWT_PRIVATE_KEY_PEM in apps/web/.env.local");
+}
+const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const pem = privateKey.export({ type: "pkcs8", format: "pem" });
+const setting = `VELO_AUTH_JWT_PRIVATE_KEY_PEM=${JSON.stringify(pem)}`;
+writeFileSync(path, env.replace(/^VELO_AUTH_JWT_PRIVATE_KEY_PEM=$/m, setting));
+NODE
 ```
 
-Open [http://localhost:3000](http://localhost:3000). To run only the web app:
+### 3. Start the web app and backend
 
 ```bash
 pnpm --filter web dev
 ```
 
-### 4. Try the merchant SDK
+With the web server running, print a data URI for the local public signing key. Set the resulting value as `VELO_AUTH_JWKS` in your **Convex development deployment** and set `VELO_AUTH_ISSUER` there to `http://localhost:3000`. Use the [Convex environment template](packages/backend/.env.example) for backend feature settings.
+
+```bash
+curl -fsS http://localhost:3000/api/auth/wallet/jwks |
+  node -p '"data:application/json;base64," + require("node:fs").readFileSync(0).toString("base64")'
+```
+
+In another terminal, select the same Convex deployment if prompted and sync the backend functions.
+
+```bash
+pnpm --filter @repo/backend dev
+```
+
+Open [http://localhost:3000](http://localhost:3000) and sign in with a Testnet wallet. For passkey sign-in, use `localhost` consistently, enable `NEXT_PUBLIC_ENABLE_PASSKEYS`, and set `NEXT_PUBLIC_VELO_WEB_AUTH_CONTRACT_ID` to the [deployed Testnet web-auth contract](contracts/web_auth/README.md#current-testnet-deployment). Remove the `NEXT_PUBLIC_WEBAUTHN_VERIFIER_CONTRACT_ID` example line to use the verifier default in code. Creating a new smart account requires a configured Testnet relayer or the kit’s funded Testnet fee payer. [Web environment template](apps/web/.env.example)
+
+For optional WalletConnect sign-in, set `NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID` and add the exact app origin to the project’s allowed origins in Reown. [Stellar Wallets Kit WalletConnect setup](https://stellarwalletskit.dev/wallets/wallet-connect.html)
+
+### Gas Station browser demo
+
+After installing workspace dependencies, run the focused browser walkthrough with a fixture project and a simulated quote. It exercises the estimate and its fallback without a live Convex project or a wallet.
+
+```bash
+pnpm --filter web exec playwright install chromium
+NEXT_PUBLIC_CONVEX_URL=https://fixture.convex.cloud \
+  pnpm --filter web test:e2e:gas --project=chromium --grep Reflector
+```
+
+### Try the merchant SDK
 
 ```ts
 import { Velo } from "@carts1024/velo-sdk";
@@ -377,7 +388,7 @@ const session = await velo.checkout.sessions.create({
 console.log(session.checkoutUrl);
 ```
 
-Continue with the [Velo Pay checkout guide](docs/velo-pay-checkout.md), [Express example](examples/express/README.md), or [Next.js App Router example](examples/nextjs-app-router/README.md).
+Continue with the [SDK checkout guide](packages/velo-sdk/README.md#creating-a-checkout-session), [Express example](examples/express/README.md), or [Next.js App Router example](examples/nextjs-app-router/README.md).
 
 ## 🧪 Test and Validate
 
@@ -563,16 +574,10 @@ claims of present availability.
 
 ## 📚 Documentation
 
-- [Velo master context](docs/velo-master-context.md) — product scope, trust boundaries, source map, and full environment reference.
-- [Velo Pay checkout](docs/velo-pay-checkout.md) — PaymentIntent and hosted checkout lifecycle.
-- [Velo Gas Station](docs/velo-gas-station.md) — server-side SDK integration, relayer setup, policy, recovery, and Testnet validation.
-- [E2E demo guide](docs/demo-setup.md) — merchant onboarding, payment, and webhook walkthrough.
-- [Velo SDK reference](packages/velo-sdk/README.md) — client setup, payment APIs, pagination, errors, and webhook verification.
-- [Velo Wallets package](packages/velo-wallets/README.md) — browser, React, and custom-element wallet integrations.
-- [Registry contract](contracts/registry/README.md) and [PayAccess contract](contracts/pay_access/README.md) — Soroban interfaces and tests.
-- [Observability architecture](docs/architecture/sprint-10-end-to-end-observability-and-redaction.md) — correlation, telemetry export, and safe redaction.
-- [Performance qualification architecture](docs/architecture/sprint-11-comparative-throughput-certification.md) — benchmark evidence and release gating.
-- [Historical PDAX settlement design](docs/prds/prd-velo-pdax/pdax-settlement-workflow.md) — retained product history; the integration is unavailable.
+- [Velo SDK](packages/velo-sdk/README.md) covers checkout, Gas Station sponsorship, and webhook verification.
+- [Velo Wallets](packages/velo-wallets/README.md) covers browser, React, and custom-element wallet integrations.
+- [Backend setup](packages/backend/convex/README.md) and [deployment variables](packages/backend/.env.example) cover Convex.
+- [Soroban contracts](contracts/README.md) covers Registry, PayAccess, and deployment. [SEP-45 web auth](contracts/web_auth/README.md) covers passkey account verification.
 
 ## ⚠️ Alpha Boundaries
 

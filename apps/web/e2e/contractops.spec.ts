@@ -1,0 +1,370 @@
+import { expect, test, type Page } from "@playwright/test";
+
+import type { GasFixtureBrowserApi, GasFixtureConfig } from "./fixtures/store";
+
+const FIXTURE_STORAGE_KEY = "velo:e2e:gas-fixture";
+const ownerProjectUrl = "/projects/project-gas-owner/contractops";
+const memberProjectUrl = "/projects/project-gas-member/contractops";
+
+declare global {
+  interface Window {
+    __veloGasE2E?: GasFixtureBrowserApi;
+  }
+}
+
+async function gotoContractOps(page: Page, config: GasFixtureConfig, url = ownerProjectUrl) {
+  await page.addInitScript(
+    ({ key, value }) => {
+      if (!window.localStorage.getItem(key)) {
+        window.localStorage.setItem(key, JSON.stringify(value));
+      }
+    },
+    { key: FIXTURE_STORAGE_KEY, value: config },
+  );
+  await page.goto(url);
+  await expect.poll(() => page.evaluate(() => Boolean(window.__veloGasE2E))).toBe(true);
+}
+
+async function fixtureCalls(page: Page) {
+  return page.evaluate(() => window.__veloGasE2E?.getCalls() ?? []);
+}
+
+test.describe("ContractOps project route", () => {
+  test("links ContractOps from Observe for the selected project by keyboard", async ({ page }) => {
+    await page.addInitScript(
+      ({ key, value }) => {
+        localStorage.setItem(key, JSON.stringify(value));
+      },
+      {
+        key: FIXTURE_STORAGE_KEY,
+        value: { session: "settings-owner", projectId: "project-gas-owner" },
+      },
+    );
+    await page.goto("/dashboard");
+    await expect.poll(() => page.evaluate(() => Boolean(window.__veloGasE2E))).toBe(true);
+
+    const projectSwitcher = page.getByRole("button", { name: /Owner Gas Project/ }).first();
+    await projectSwitcher.click();
+    await page.getByRole("menuitem", { name: /member-only-gas-project/ }).click();
+    await expect(projectSwitcher).toContainText("/member-only-gas-project");
+
+    await page.getByRole("button", { name: "Observe", exact: true }).click();
+    const contractOpsLink = page.getByRole("link", { name: "ContractOps" });
+    await expect(contractOpsLink).toHaveAttribute(
+      "href",
+      "/projects/project-gas-member/contractops",
+    );
+    await contractOpsLink.focus();
+    await page.keyboard.press("Enter");
+
+    await expect(page).toHaveURL(memberProjectUrl);
+    await expect(page.getByRole("heading", { name: "Tracked contracts" })).toBeVisible();
+    await expect(
+      page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
+    ).toHaveCount(2);
+    await expect(contractOpsLink).toHaveAttribute("data-active", "true");
+  });
+
+  test("shows the authorized project's tracked contracts and loads another page", async ({
+    page,
+  }) => {
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+
+    await expect(page.getByRole("heading", { name: "ContractOps" })).toBeVisible();
+    await expect(page.getByText("Testnet", { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Tracked contracts" })).toBeVisible();
+    await expect(
+      page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
+    ).toHaveCount(20);
+    await page.getByRole("button", { name: "Load more" }).click();
+    await expect(
+      page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
+    ).toHaveCount(25);
+    await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+
+    const trackerReads = (await fixtureCalls(page)).filter(
+      (call) => call.functionName === "contract_ops/query:listByProject",
+    );
+    expect(trackerReads).toHaveLength(2);
+    expect(trackerReads[0]?.args).toMatchObject({ projectId: "project-gas-owner" });
+  });
+
+  test("allows project viewers to read their tracked contracts", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(
+      page,
+      { session: "viewer", projectId: "project-gas-member" },
+      memberProjectUrl,
+    );
+
+    await expect(page.getByRole("heading", { name: "Tracked contracts" })).toBeVisible();
+    await expect(
+      page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
+    ).toHaveCount(2);
+    await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Track contract" })).toHaveCount(0);
+    await expect(page.getByLabel("Active Registry link")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /Refresh/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /Untrack contract/ })).toHaveCount(0);
+  });
+
+  test("lets editors track an active Registry link and reports a shared cooldown", async ({
+    page,
+  }) => {
+    await gotoContractOps(page, { session: "editor", projectId: "project-gas-owner" });
+    const selector = page.getByLabel("Active Registry link");
+    await expect(selector.locator("option")).toHaveCount(1);
+    await expect(selector.locator("option").first()).toHaveAttribute(
+      "value",
+      "project-contract-project-gas-owner-active",
+    );
+
+    await selector.focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+    const actionName = "contract_ops/action:startTracking";
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).filter((call) => call.functionName === actionName).length,
+      )
+      .toBe(1);
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).find((call) => call.functionName === actionName)?.args,
+      )
+      .toMatchObject({
+        projectId: "project-gas-owner",
+        projectContractId: "project-contract-project-gas-owner-active",
+      });
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, { status: "cooldown", retryAfterMs: 4_200 }),
+      actionName,
+    );
+    await expect(page.getByRole("status")).toContainText("Please wait 5 seconds");
+  });
+
+  test("supports the tracking lifecycle by keyboard and retains historical TTL values", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, {
+      session: "owner",
+      projectId: "project-gas-owner",
+      scenario: "contractops-lifecycle",
+    });
+    const selector = page.getByLabel("Active Registry link");
+    await selector.focus();
+    await page.keyboard.press("Tab");
+    const trackButton = page.getByRole("button", { name: "Track contract" });
+    await expect(trackButton).toBeFocused();
+    await page.keyboard.press("Enter");
+
+    const startName = "contract_ops/action:startTracking";
+    await expect
+      .poll(async () => (await fixtureCalls(page)).some((call) => call.functionName === startName))
+      .toBe(true);
+    await expect(page.getByRole("button", { name: "Working…" })).toBeDisabled();
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), startName);
+    const tracker = page
+      .getByRole("list", { name: "Tracked Testnet contracts" })
+      .getByRole("listitem");
+    await expect(tracker).toHaveCount(1);
+    const instance = tracker.getByRole("region", { name: "Contract instance" });
+    const code = tracker.getByRole("region", { name: "WASM code" });
+    await expect(instance.getByText("Live at last read")).toBeVisible();
+    await expect(code.getByText("Live at last read")).toBeVisible();
+
+    const refreshButton = tracker.getByRole("button", { name: "Refresh" });
+    await refreshButton.focus();
+    await page.keyboard.press("Enter");
+    const refreshName = "contract_ops/action:refresh";
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).filter((call) => call.functionName === refreshName).length,
+      )
+      .toBe(1);
+    await expect(refreshButton).toBeDisabled();
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), refreshName);
+    await expect(instance.getByText("Live at last read")).toBeVisible();
+    await expect(code.getByText("Unknown")).toBeVisible();
+    await expect(code.getByText("Last known reading.")).toBeVisible();
+    await expect(code.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true })).toBeVisible();
+
+    await refreshButton.focus();
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).filter((call) => call.functionName === refreshName).length,
+      )
+      .toBe(2);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), refreshName);
+    await expect(tracker.getByText("Latest TTL read unavailable")).toBeVisible();
+    await expect(instance.getByText("Unknown")).toBeVisible();
+    await expect(code.getByText("Unknown")).toBeVisible();
+    await expect(instance.getByText("Last known reading.")).toBeVisible();
+    await expect(code.getByText("Last known reading.")).toBeVisible();
+    await expect(
+      instance.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true }),
+    ).toBeVisible();
+    await expect(code.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true })).toBeVisible();
+
+    const untrackTrigger = tracker.getByRole("button", { name: /Untrack contract/ });
+    await untrackTrigger.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("alertdialog");
+    const cancelButton = dialog.getByRole("button", { name: "Cancel" });
+    await expect(dialog).toContainText("official Registry link remains active");
+    await expect(cancelButton).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(untrackTrigger).toBeFocused();
+    expect(
+      (await fixtureCalls(page)).some(
+        (call) => call.functionName === "contract_ops/mutation:stopTracking",
+      ),
+    ).toBe(false);
+
+    await page.keyboard.press("Enter");
+    await expect(cancelButton).toBeFocused();
+    await page.keyboard.press("Tab");
+    const confirmButton = dialog.getByRole("button", { name: "Untrack contract" });
+    await expect(confirmButton).toBeFocused();
+    await page.keyboard.press("Enter");
+    const mutationName = "contract_ops/mutation:stopTracking";
+    await expect
+      .poll(async () =>
+        (await fixtureCalls(page)).some((call) => call.functionName === mutationName),
+      )
+      .toBe(true);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
+    await expect(tracker).toHaveCount(0);
+    await expect(page.getByRole("status")).toContainText("official Registry link remains active");
+    await expect(selector.locator("option")).toHaveCount(1);
+  });
+
+  test("shows separate TTL observations and marks them stale without another read", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await page.setViewportSize({ width: 360, height: 800 });
+    await gotoContractOps(
+      page,
+      { session: "viewer", projectId: "project-gas-member" },
+      memberProjectUrl,
+    );
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    const code = page.getByRole("region", { name: "WASM code" }).first();
+    await expect(instance.getByText("Live at last read")).toBeVisible();
+    await expect(code.getByText("Live at last read")).toBeVisible();
+    await expect(instance.getByText("1,010,000")).toBeVisible();
+    await expect(instance.getByText("1,000,000")).toBeVisible();
+    await expect(instance.getByText("10,000", { exact: true })).toBeVisible();
+    await expect(
+      instance.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true }),
+    ).toBeVisible();
+
+    const trackerReadsBeforeExpiry = (await fixtureCalls(page)).filter(
+      (call) => call.functionName === "contract_ops/query:listByProject",
+    ).length;
+    await page.clock.fastForward(5 * 60 * 1_000);
+    await expect(instance.getByText("Stale")).toBeVisible();
+    await expect(instance.getByText("Last known reading.")).toBeVisible();
+    const trackerReadsAfterExpiry = (await fixtureCalls(page)).filter(
+      (call) => call.functionName === "contract_ops/query:listByProject",
+    ).length;
+    expect(trackerReadsAfterExpiry).toBe(trackerReadsBeforeExpiry);
+  });
+
+  test("shows an empty state only after the authorized tracker read completes", async ({
+    page,
+  }) => {
+    await gotoContractOps(page, {
+      session: "editor",
+      projectId: "project-gas-owner",
+      scenario: "contractops-empty",
+    });
+
+    await expect(page.getByRole("heading", { name: "No tracked contracts" })).toBeVisible();
+    expect(
+      (await fixtureCalls(page)).some(
+        (call) => call.functionName === "contract_ops/query:listByProject",
+      ),
+    ).toBe(true);
+  });
+
+  test("hides tracker reads for inaccessible projects", async ({ page }) => {
+    await gotoContractOps(
+      page,
+      { session: "nonmember", projectId: "project-gas-member" },
+      memberProjectUrl,
+    );
+
+    await expect(page.getByRole("heading", { name: "Project unavailable" })).toBeVisible();
+    await page.getByRole("button", { name: "Observe", exact: true }).click();
+    const contractOpsItem = page
+      .locator('[aria-disabled="true"]')
+      .filter({ hasText: "ContractOps" });
+    await expect(contractOpsItem).toHaveAttribute("aria-disabled", "true");
+    await expect(contractOpsItem).not.toHaveAttribute("href");
+    const calls = await fixtureCalls(page);
+    expect(calls.some((call) => call.functionName === "contract_ops/query:listByProject")).toBe(
+      false,
+    );
+  });
+
+  test("sends disconnected visitors through the existing login flow", async ({ page }) => {
+    await gotoContractOps(page, { session: "disconnected", projectId: "project-gas-owner" });
+
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.getByRole("heading", { name: "Connect to Console" })).toBeVisible();
+    expect(
+      (await fixtureCalls(page)).some(
+        (call) => call.functionName === "contract_ops/query:listByProject",
+      ),
+    ).toBe(false);
+  });
+
+  test("recovers from a tracker read failure without exposing provider details", async ({
+    page,
+  }) => {
+    await gotoContractOps(page, {
+      session: "owner",
+      projectId: "project-gas-owner",
+      scenario: "contractops-read-error",
+    });
+
+    await expect(page.getByRole("heading", { name: "ContractOps unavailable" })).toBeVisible();
+    await expect(page.getByText("fixture tracker provider failure")).toHaveCount(0);
+    await page.evaluate((key) => {
+      const current = JSON.parse(window.localStorage.getItem(key) ?? "{}");
+      window.localStorage.setItem(key, JSON.stringify({ ...current, scenario: "default" }));
+      window.__veloGasE2E?.configure({ session: "owner", scenario: "default" });
+    }, FIXTURE_STORAGE_KEY);
+    await page.getByRole("button", { name: "Retry" }).click();
+
+    await expect(page.getByRole("heading", { name: "Tracked contracts" })).toBeVisible();
+    await expect(
+      page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
+    ).toHaveCount(20);
+  });
+
+  test("clears prior tracker rows when the project route changes", async ({ page }) => {
+    await gotoContractOps(page, { session: "settings-owner", projectId: "project-gas-owner" });
+    await expect(
+      page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
+    ).toHaveCount(20);
+    await page.evaluate(() => {
+      window.__veloGasE2E?.configure({ session: "viewer", projectId: "project-gas-member" });
+    });
+    await page.goto(memberProjectUrl);
+    await expect(page.getByText("Member-only Gas Project")).toBeVisible();
+    await expect(
+      page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
+    ).toHaveCount(2);
+  });
+});

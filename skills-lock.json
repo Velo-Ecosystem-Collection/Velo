@@ -1,47 +1,96 @@
 {
-  "version": 1,
   "skills": {
+    "agentic-payments": {
+      "commit": "92434af940354a671979c17f89471ee24432dfab",
+      "computedHash": "813c82ac25432c2a08d0d5766cf623ba77e81f27bb490efef8bccb2a5c87db20",
+      "skillPath": "skills/agentic-payments/SKILL.md",
+      "source": "stellar/stellar-dev-skill",
+      "sourceType": "github"
+    },
+    "assets": {
+      "commit": "92434af940354a671979c17f89471ee24432dfab",
+      "computedHash": "7dc8b2d3b57829adfed9b01f088eceee52f57b310eb8ea746eb9d6aebdc91c8e",
+      "skillPath": "skills/assets/SKILL.md",
+      "source": "stellar/stellar-dev-skill",
+      "sourceType": "github"
+    },
     "cavecrew": {
-      "source": "JuliusBrussee/caveman",
-      "sourceType": "github",
+      "computedHash": "e762bfe74f9b696a329f8eeae88d5661b1edd73fb2638d2e5c51c0ac3157d571",
       "skillPath": "skills/cavecrew/SKILL.md",
-      "computedHash": "505d836228d1c5e14834ff5d62aad72390c7d27f79c6aa7f9a7a55ed6606d6a2"
+      "source": "JuliusBrussee/caveman",
+      "sourceType": "github"
     },
     "caveman": {
-      "source": "JuliusBrussee/caveman",
-      "sourceType": "github",
+      "computedHash": "aea403e6fac55a7404d337faa8e6b76188d67d1c078c651fd06590ddcfdcabef",
       "skillPath": "skills/caveman/SKILL.md",
-      "computedHash": "1902fa0b569912d0c05736d8d98a72097d9b82719aac88c0c1d03bb546f9176d"
+      "source": "JuliusBrussee/caveman",
+      "sourceType": "github"
     },
     "caveman-commit": {
-      "source": "JuliusBrussee/caveman",
-      "sourceType": "github",
+      "computedHash": "248b3a443a6f80ccaa99741c60078379c7d316077e3bb52cc6ccb0f29037a9cf",
       "skillPath": "skills/caveman-commit/SKILL.md",
-      "computedHash": "790a4eeace0be35c6691faf923518ba5bd50f1f1305d1101d09dd4971be94e00"
+      "source": "JuliusBrussee/caveman",
+      "sourceType": "github"
     },
     "caveman-compress": {
-      "source": "JuliusBrussee/caveman",
-      "sourceType": "github",
+      "computedHash": "6257f0226dfbe484492f2f3d4d0ae8febce2259851eae5f3f815166f28c9b173",
       "skillPath": "skills/caveman-compress/SKILL.md",
-      "computedHash": "1e9b3e2bf68b75dc0252c4328c8514bea79d4d8f7d7259da616ba7d12cad6865"
+      "source": "JuliusBrussee/caveman",
+      "sourceType": "github"
     },
     "caveman-help": {
-      "source": "JuliusBrussee/caveman",
-      "sourceType": "github",
+      "computedHash": "339d1420e9cf715d7e56623459ff6f06a1c576734e2e91f0aa5fe98cfebadcfc",
       "skillPath": "skills/caveman-help/SKILL.md",
-      "computedHash": "dd85267e76baad76995157e7b9f762dfa557cd58951ee92af0c283f48aa26537"
+      "source": "JuliusBrussee/caveman",
+      "sourceType": "github"
     },
     "caveman-review": {
-      "source": "JuliusBrussee/caveman",
-      "sourceType": "github",
+      "computedHash": "12fb28584817d4073e99fb0cb003562e363348460d85d25c1b08068ec80cad37",
       "skillPath": "skills/caveman-review/SKILL.md",
-      "computedHash": "fb7214a1c5793bae6ba8b1be4329e2e6f40dbec6dd911dfb335ad29f09c316a1"
+      "source": "JuliusBrussee/caveman",
+      "sourceType": "github"
     },
     "caveman-stats": {
-      "source": "JuliusBrussee/caveman",
-      "sourceType": "github",
+      "computedHash": "c10c9cd5e084c70bbf6e81e15c73bab94138f6f6b245fd1354574ded8452e357",
       "skillPath": "skills/caveman-stats/SKILL.md",
-      "computedHash": "47ce2de3d6cb39a75047b5c962e4eb3da15594e7397c94103e9a104d42626553"
+      "source": "JuliusBrussee/caveman",
+      "sourceType": "github"
+    },
+    "cross-chain": {
+      "commit": "92434af940354a671979c17f89471ee24432dfab",
+      "computedHash": "5246e788f926147983b9394727519cdd3a5c6f06c1115a66eac9e8474da9af2a",
+      "skillPath": "skills/cross-chain/SKILL.md",
+      "source": "stellar/stellar-dev-skill",
+      "sourceType": "github"
+    },
+    "dapp": {
+      "commit": "92434af940354a671979c17f89471ee24432dfab",
+      "computedHash": "6cd65e2d9568305fcb6eebd7f13f055a4326360541d043c66ae428bfd645bb7b",
+      "skillPath": "skills/dapp/SKILL.md",
+      "source": "stellar/stellar-dev-skill",
+      "sourceType": "github"
+    },
+    "smart-contracts": {
+      "commit": "92434af940354a671979c17f89471ee24432dfab",
+      "computedHash": "b4e9fc68a9f36c9df02c17fcd7ba0c1770416beb718d8d6a5ff704aad612d5a7",
+      "skillPath": "skills/smart-contracts/SKILL.md",
+      "source": "stellar/stellar-dev-skill",
+      "sourceType": "github"
+    },
+    "standards": {
+      "commit": "92434af940354a671979c17f89471ee24432dfab",
+      "computedHash": "e7629e4d50d9bd2ece79e94af181d1ffe76f3d9767214f015b8e4685382080e7",
+      "skillPath": "skills/standards/SKILL.md",
+      "source": "stellar/stellar-dev-skill",
+      "sourceType": "github"
+    },
+    "zk-proofs": {
+      "commit": "92434af940354a671979c17f89471ee24432dfab",
+      "computedHash": "9772fa4beef7431b363b2cefa8451b89a9c7c358ce1fcddcb55c2e65dac620bf",
+      "skillPath": "skills/zk-proofs/SKILL.md",
+      "source": "stellar/stellar-dev-skill",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }

@@ -1,5 +1,11 @@
 "use client";
 
+import {
+  formatReflectorCapUsd,
+  formatReflectorTimestamp,
+  parseReflectorPriceQuote,
+  type ReflectorPriceQuote,
+} from "@/core/stellar/reflector-price";
 import { api } from "@repo/backend/convex/_generated/api";
 import { Badge } from "@repo/ui/components/ui-customs/badge";
 import { Alert, AlertDescription, AlertTitle } from "@repo/ui/components/ui/alert";
@@ -32,7 +38,7 @@ import {
 } from "@repo/ui/components/ui/table";
 import { useConvexConnectionState, useQuery } from "convex/react";
 import { AlertCircleIcon, BarChart3Icon, InfoIcon, WifiOffIcon } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import type { Id } from "@repo/backend/convex/_generated/dataModel";
 
@@ -60,12 +66,14 @@ export type GasTelemetryConnectionState = {
 type GasTelemetryProps = {
   projectId: Id<"projects">;
   policy: GasPolicySnapshot | null | undefined;
+  isActive: boolean;
 };
 
 export type GasTelemetryViewProps = {
   telemetry: GasTelemetrySnapshot | undefined;
   policy: GasPolicySnapshot | null | undefined;
   reportingDayKey: string;
+  reflectorQuote?: ReflectorPriceQuote | null;
   connectionState?: Pick<
     GasTelemetryConnectionState,
     "isWebSocketConnected" | "hasEverConnected" | "connectionCount"
@@ -140,10 +148,12 @@ function TelemetryMetric({
   label,
   value,
   description,
+  secondary,
 }: {
   label: string;
   value: string;
   description: string;
+  secondary?: ReactNode;
 }) {
   return (
     <Card>
@@ -153,6 +163,7 @@ function TelemetryMetric({
       </CardHeader>
       <CardContent>
         <p className="break-words font-mono text-xl font-semibold tabular-nums">{value}</p>
+        {secondary}
       </CardContent>
     </Card>
   );
@@ -412,6 +423,7 @@ export function GasTelemetryView({
   telemetry,
   policy,
   reportingDayKey,
+  reflectorQuote = null,
   connectionState = DEFAULT_CONNECTION_STATE,
 }: GasTelemetryViewProps) {
   const isConnected = connectionState?.isWebSocketConnected ?? true;
@@ -435,6 +447,9 @@ export function GasTelemetryView({
       : policy === null
         ? "Unavailable"
         : `${policy.walletHourlyLimit} request(s) per wallet`;
+  const capUsd = reflectorQuote
+    ? formatReflectorCapUsd(telemetry?.policyCapStroops ?? null, reflectorQuote)
+    : null;
 
   return (
     <section className="grid min-w-0 gap-4" aria-labelledby="gas-telemetry-title">
@@ -482,6 +497,16 @@ export function GasTelemetryView({
           label="Daily cap"
           value={dailyCap}
           description="Configured exact XLM budget for the policy."
+          secondary={
+            reflectorQuote && capUsd ? (
+              <p className="mt-2 text-xs text-muted-foreground">
+                ≈ {capUsd} USD at the quoted XLM price. Reflector quote{" "}
+                <time dateTime={new Date(reflectorQuote.timestamp * 1000).toISOString()}>
+                  {formatReflectorTimestamp(reflectorQuote.timestamp)}
+                </time>
+              </p>
+            ) : null
+          }
         />
         <TelemetryMetric
           label="Configured requests per wallet"
@@ -496,7 +521,8 @@ export function GasTelemetryView({
   );
 }
 
-export function GasTelemetry({ projectId, policy }: GasTelemetryProps) {
+export function GasTelemetry({ projectId, policy, isActive }: GasTelemetryProps) {
+  const [reflectorQuote, setReflectorQuote] = useState<ReflectorPriceQuote | null>(null);
   const connectionState = useConvexConnectionState();
   const reportingDayKey = useUtcReportingDay(connectionState);
   const telemetry = useQuery(api.gas.queries.getTelemetry, {
@@ -505,11 +531,49 @@ export function GasTelemetry({ projectId, policy }: GasTelemetryProps) {
   });
   const currentTelemetry = telemetry?.reportingDayKey === reportingDayKey ? telemetry : undefined;
 
+  useEffect(() => {
+    if (!isActive) {
+      setReflectorQuote(null);
+      return;
+    }
+
+    let isActiveRequest = true;
+    let timer: number | undefined;
+    let controller: AbortController | undefined;
+
+    async function refreshQuote() {
+      controller = new AbortController();
+      try {
+        const response = await fetch("/api/gas/xlm-usd", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Reflector price request failed.");
+
+        const body: unknown = await response.json();
+        const quote = parseReflectorPriceQuote(body);
+        if (isActiveRequest) setReflectorQuote(quote);
+      } catch {
+        if (isActiveRequest) setReflectorQuote(null);
+      } finally {
+        if (isActiveRequest) timer = window.setTimeout(() => void refreshQuote(), 60_000);
+      }
+    }
+
+    void refreshQuote();
+    return () => {
+      isActiveRequest = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+      controller?.abort();
+    };
+  }, [isActive]);
+
   return (
     <GasTelemetryView
       telemetry={currentTelemetry}
       policy={policy}
       reportingDayKey={reportingDayKey}
+      reflectorQuote={reflectorQuote}
       connectionState={connectionState}
     />
   );

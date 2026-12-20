@@ -43,7 +43,9 @@ function responseStatus(error: unknown): number | null {
 function isAuthorizationError(error: unknown): boolean {
   return (
     error instanceof Error &&
-    /not authenticated|unauthorized|owner access required/i.test(error.message)
+    /not authenticated|unauthorized|owner access required|classic stellar wallet/i.test(
+      error.message,
+    )
   );
 }
 

@@ -11,6 +11,7 @@
     "start": "next start",
     "test": "node --experimental-strip-types --test features/**/*.test.ts core/**/*.test.ts",
     "test:e2e": "playwright test",
+    "test:e2e:contractops": "playwright test --config=playwright.contractops.config.ts",
     "test:e2e:create-project": "playwright test --config=playwright.create-project.config.ts",
     "test:e2e:gas": "playwright test --config=playwright.gas.config.ts",
     "test:e2e:project-settings": "playwright test --config=playwright.project-settings.config.ts",

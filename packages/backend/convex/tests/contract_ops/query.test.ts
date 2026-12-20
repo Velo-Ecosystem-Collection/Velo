@@ -152,6 +152,84 @@ test("owners, editors, and viewers can read only their project's tracker project
   ).rejects.toThrow("Project unavailable");
 });
 
+test("warning settings default to disabled and are readable by project members", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const editorAddress = Keypair.random().publicKey();
+  const viewerAddress = Keypair.random().publicKey();
+  const projectId = await createProject(t, "contractops-warning-settings");
+  const disabledProjectId = await createProject(t, "contractops-warning-disabled");
+  const clearedProjectId = await createProject(t, "contractops-warning-cleared");
+  const editor = asWallet(t, editorAddress);
+  const viewer = asWallet(t, viewerAddress);
+
+  await t.run(async (ctx) => {
+    await ctx.db.patch(projectId, {
+      contractOpsWarningPolicy: { thresholdLedgers: 0, revision: 2 },
+    });
+    await ctx.db.patch(clearedProjectId, {
+      contractOpsWarningPolicy: { thresholdLedgers: null, revision: 3 },
+    });
+    await ctx.db.insert("projectMemberships", {
+      projectId,
+      walletAddress: editorAddress,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await ctx.db.insert("projectMemberships", {
+      projectId,
+      walletAddress: viewerAddress,
+      role: "viewer",
+      addedBy: OWNER,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+
+  for (const wallet of [owner, editor, viewer]) {
+    await expect(
+      wallet.query(api.contract_ops.query.getWarningSettings, { projectId }),
+    ).resolves.toEqual({ thresholdLedgers: 0, revision: 2 });
+  }
+  await expect(
+    owner.query(api.contract_ops.query.getWarningSettings, { projectId: disabledProjectId }),
+  ).resolves.toEqual({ thresholdLedgers: null, revision: 0 });
+  await expect(
+    owner.query(api.contract_ops.query.getWarningSettings, { projectId: clearedProjectId }),
+  ).resolves.toEqual({ thresholdLedgers: null, revision: 3 });
+});
+
+test("warning settings deny anonymous, foreign, retired, and missing project reads", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const projectId = await createProject(t, "contractops-warning-private");
+  const foreignProjectId = await createProject(
+    t,
+    "contractops-warning-foreign",
+    Keypair.random().publicKey(),
+  );
+  const retiredProjectId = await createProject(t, "contractops-warning-retired");
+  const missingProjectId = await createProject(t, "contractops-warning-missing");
+
+  await t.run(async (ctx) => {
+    await ctx.db.patch(retiredProjectId, { retiredAt: NOW });
+    await ctx.db.delete("projects", missingProjectId);
+  });
+
+  for (const inaccessibleProjectId of [foreignProjectId, retiredProjectId, missingProjectId]) {
+    await expect(
+      owner.query(api.contract_ops.query.getWarningSettings, {
+        projectId: inaccessibleProjectId,
+      }),
+    ).rejects.toThrow("Project unavailable");
+  }
+  await expect(t.query(api.contract_ops.query.getWarningSettings, { projectId })).rejects.toThrow(
+    "Project unavailable",
+  );
+});
+
 test("pagination is bounded and traverses more than one page without duplicates", async () => {
   const t = convexTest(schema, modules);
   const owner = asWallet(t, OWNER);

@@ -22,6 +22,28 @@ const contractOpsTrackerProjectionValidator = v.object({
   lastGoodCode: v.optional(contractOpsObservationValidator),
 });
 
+const contractOpsWarningSettingsValidator = v.object({
+  thresholdLedgers: v.union(v.number(), v.null()),
+  revision: v.number(),
+});
+
+export const getWarningSettings = query({
+  args: { projectId: v.id("projects") },
+  returns: contractOpsWarningSettingsValidator,
+  handler: async (ctx, args) => {
+    try {
+      const { project } = await requireProjectRole(ctx, args.projectId, "viewer");
+      const policy = project.contractOpsWarningPolicy;
+      return {
+        thresholdLedgers: policy?.thresholdLedgers ?? null,
+        revision: policy?.revision ?? 0,
+      };
+    } catch {
+      throw new Error("Project unavailable");
+    }
+  },
+});
+
 export const listByProject = query({
   args: {
     projectId: v.id("projects"),

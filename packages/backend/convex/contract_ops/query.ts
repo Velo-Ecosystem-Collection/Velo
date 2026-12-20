@@ -3,7 +3,11 @@ import { v } from "convex/values";
 
 import { query } from "../_generated/server";
 import { requireProjectRole } from "../playground_projects/helpers";
-import { contractOpsAttemptOutcomeValidator, contractOpsObservationValidator } from "./schema";
+import {
+  contractOpsAttemptOutcomeValidator,
+  contractOpsObservationValidator,
+  contractOpsWarningSettingsValidator,
+} from "./schema";
 
 const MAX_TRACKERS_PER_PAGE = 100;
 
@@ -20,11 +24,6 @@ const contractOpsTrackerProjectionValidator = v.object({
   ),
   lastGoodInstance: v.optional(contractOpsObservationValidator),
   lastGoodCode: v.optional(contractOpsObservationValidator),
-});
-
-const contractOpsWarningSettingsValidator = v.object({
-  thresholdLedgers: v.union(v.number(), v.null()),
-  revision: v.number(),
 });
 
 export const getWarningSettings = query({

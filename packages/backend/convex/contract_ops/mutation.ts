@@ -1,8 +1,48 @@
 import { assertValidContractId } from "@repo/stellar/validation";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 
 import { internalMutation, mutation } from "../_generated/server";
 import { requireProjectRole } from "../playground_projects/helpers";
+import { contractOpsWarningSettingsValidator } from "./schema";
+
+const MAX_WARNING_THRESHOLD_LEDGERS = 1_000_000;
+
+export const updateWarningSettings = mutation({
+  args: {
+    projectId: v.id("projects"),
+    thresholdLedgers: v.union(v.number(), v.null()),
+  },
+  returns: contractOpsWarningSettingsValidator,
+  handler: async (ctx, args) => {
+    let access;
+    try {
+      access = await requireProjectRole(ctx, args.projectId, "editor");
+    } catch {
+      throw new Error("Project unavailable");
+    }
+
+    const thresholdLedgers = args.thresholdLedgers;
+    if (
+      thresholdLedgers !== null &&
+      (!Number.isSafeInteger(thresholdLedgers) ||
+        thresholdLedgers < 0 ||
+        thresholdLedgers > MAX_WARNING_THRESHOLD_LEDGERS)
+    ) {
+      throw new ConvexError("Threshold must be a whole number from 0 to 1,000,000 ledgers");
+    }
+
+    const currentPolicy = access.project.contractOpsWarningPolicy;
+    const current = {
+      thresholdLedgers: currentPolicy?.thresholdLedgers ?? null,
+      revision: currentPolicy?.revision ?? 0,
+    };
+    if (current.thresholdLedgers === thresholdLedgers) return current;
+
+    const settings = { thresholdLedgers, revision: current.revision + 1 };
+    await ctx.db.patch(args.projectId, { contractOpsWarningPolicy: settings });
+    return settings;
+  },
+});
 
 export const startTracking = internalMutation({
   args: {

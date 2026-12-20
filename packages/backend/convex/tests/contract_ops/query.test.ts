@@ -230,6 +230,106 @@ test("warning settings deny anonymous, foreign, retired, and missing project rea
   );
 });
 
+test("owners and editors save, clear, and revise warning thresholds", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const editorAddress = Keypair.random().publicKey();
+  const projectId = await createProject(t, "contractops-warning-writes");
+  const editor = asWallet(t, editorAddress);
+
+  await t.run(async (ctx) => {
+    await ctx.db.insert("projectMemberships", {
+      projectId,
+      walletAddress: editorAddress,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+
+  const update = (thresholdLedgers: number | null) =>
+    owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+      projectId,
+      thresholdLedgers,
+    });
+
+  await expect(update(0)).resolves.toEqual({ thresholdLedgers: 0, revision: 1 });
+  await expect(update(0)).resolves.toEqual({ thresholdLedgers: 0, revision: 1 });
+  await expect(
+    editor.mutation(api.contract_ops.mutation.updateWarningSettings, {
+      projectId,
+      thresholdLedgers: 1_000_000,
+    }),
+  ).resolves.toEqual({ thresholdLedgers: 1_000_000, revision: 2 });
+  await expect(update(null)).resolves.toEqual({ thresholdLedgers: null, revision: 3 });
+  await expect(update(null)).resolves.toEqual({ thresholdLedgers: null, revision: 3 });
+  await expect(update(25)).resolves.toEqual({ thresholdLedgers: 25, revision: 4 });
+  await expect(Promise.all([update(30), update(30)])).resolves.toEqual([
+    { thresholdLedgers: 30, revision: 5 },
+    { thresholdLedgers: 30, revision: 5 },
+  ]);
+});
+
+test("warning threshold writes reject invalid values and unauthorized projects", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const viewerAddress = Keypair.random().publicKey();
+  const projectId = await createProject(t, "contractops-warning-write-denials");
+  const foreignProjectId = await createProject(
+    t,
+    "contractops-warning-write-foreign",
+    Keypair.random().publicKey(),
+  );
+  const retiredProjectId = await createProject(t, "contractops-warning-write-retired");
+
+  await t.run(async (ctx) => {
+    await ctx.db.insert("projectMemberships", {
+      projectId,
+      walletAddress: viewerAddress,
+      role: "viewer",
+      addedBy: OWNER,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await ctx.db.patch(retiredProjectId, { retiredAt: NOW });
+  });
+
+  const write = (targetProjectId: Id<"projects">, thresholdLedgers: number | null) =>
+    owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+      projectId: targetProjectId,
+      thresholdLedgers,
+    });
+
+  for (const invalidThreshold of [-1, 1.5, 1_000_001, Number.MAX_SAFE_INTEGER + 1]) {
+    await expect(write(projectId, invalidThreshold)).rejects.toThrow(
+      "Threshold must be a whole number",
+    );
+  }
+  for (const invalidThreshold of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    await expect(write(projectId, invalidThreshold)).rejects.toThrow();
+  }
+
+  await expect(write(foreignProjectId, 10)).rejects.toThrow("Project unavailable");
+  await expect(write(retiredProjectId, 10)).rejects.toThrow("Project unavailable");
+  await expect(
+    asWallet(t, viewerAddress).mutation(api.contract_ops.mutation.updateWarningSettings, {
+      projectId,
+      thresholdLedgers: 10,
+    }),
+  ).rejects.toThrow("Project unavailable");
+  await expect(
+    t.mutation(api.contract_ops.mutation.updateWarningSettings, {
+      projectId,
+      thresholdLedgers: 10,
+    }),
+  ).rejects.toThrow("Project unavailable");
+
+  await expect(
+    owner.query(api.contract_ops.query.getWarningSettings, { projectId }),
+  ).resolves.toEqual({ thresholdLedgers: null, revision: 0 });
+});
+
 test("pagination is bounded and traverses more than one page without duplicates", async () => {
   const t = convexTest(schema, modules);
   const owner = asWallet(t, OWNER);

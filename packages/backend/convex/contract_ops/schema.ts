@@ -16,6 +16,11 @@ export const contractOpsAttemptOutcomeValidator = v.union(
   v.literal("unsupported"),
 );
 
+export const contractOpsWarningSettingsValidator = v.object({
+  thresholdLedgers: v.union(v.number(), v.null()),
+  revision: v.number(),
+});
+
 const contractOpsTracker = defineTable({
   projectId: v.id("projects"),
   projectContractId: v.id("projectContracts"),

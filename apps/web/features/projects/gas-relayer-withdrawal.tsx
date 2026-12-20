@@ -160,6 +160,19 @@ export function GasRelayerWithdrawal({ projectId }: GasRelayerWithdrawalProps) {
     status.transactionHash === null &&
     ["prepared", "waiting_exposure", "ready_to_send"].includes(status.status);
 
+  if (wallet.identityType === "passkey_smart_account") {
+    return (
+      <Alert>
+        <InfoIcon />
+        <AlertTitle>Withdrawal needs a classic Stellar wallet</AlertTitle>
+        <AlertDescription>
+          Connect the classic Stellar wallet that owns this project to authorize a relayer
+          withdrawal. Smart account withdrawal signing is not supported yet.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+
   return (
     <div className="grid gap-3 rounded-lg border border-border/70 p-4">
       <div className="grid gap-1">

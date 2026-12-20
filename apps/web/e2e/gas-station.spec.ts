@@ -57,6 +57,17 @@ async function seedFixture(page: Page, config: GasFixtureConfig) {
 }
 
 async function gotoGas(page: Page, config: GasFixtureConfig, url = ownerProjectUrl) {
+  await page.unroute("**/api/gas/xlm-usd");
+  await page.route("**/api/gas/xlm-usd", async (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        price: "50000000000000",
+        timestamp: Math.floor(Date.now() / 1000),
+      }),
+    }),
+  );
   await seedFixture(page, config);
   await page.goto(url);
   await expect.poll(() => page.evaluate(() => Boolean(window.__veloGasE2E))).toBe(true);
@@ -259,6 +270,45 @@ test.describe("integrated Gas Station simulated browser regressions", () => {
     await expect(page.getByLabel("Daily cap (XLM)")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Fee telemetry" })).toBeHidden();
     await expect(page.getByRole("heading", { name: "Policy summary" })).toBeHidden();
+  });
+
+  test("loads the Reflector estimate only while Activity is selected", async ({ page }) => {
+    const quoteRequests: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().includes("/api/gas/xlm-usd")) quoteRequests.push(request.url());
+    });
+
+    await gotoGas(page, { session: "owner", projectId: "project-gas-owner" });
+    expect(quoteRequests).toHaveLength(0);
+
+    await openGasTab(page, "Activity");
+    await expect(page.getByText(/≈ \$10\.00 USD at the quoted XLM price/)).toBeVisible();
+    await expect(page.getByText(/Reflector quote .* UTC/)).toBeVisible();
+    expect(quoteRequests).toHaveLength(1);
+
+    await openGasTab(page, "Settings");
+    await expect(page.getByText(/≈ \$10\.00 USD at the quoted XLM price/)).toBeHidden();
+  });
+
+  test("keeps the XLM cap visible when Reflector is unavailable", async ({ page }) => {
+    await gotoGas(page, { session: "owner", projectId: "project-gas-owner" });
+    await page.unroute("**/api/gas/xlm-usd");
+    await page.route("**/api/gas/xlm-usd", (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Reflector price is temporarily unavailable." }),
+      }),
+    );
+
+    await openGasTab(page, "Activity");
+    await expect(
+      page.getByRole("region", { name: "Fee telemetry" }).getByText("20.0000000 XLM", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(page.getByText(/Reflector quote/)).toHaveCount(0);
+    await expect(page.getByText(/≈ \$10\.00 USD at the quoted XLM price/)).toHaveCount(0);
   });
 
   test("covers owner/editor/viewer access and sidebar navigation", async ({ page }, testInfo) => {

@@ -9,7 +9,11 @@ import type { RelayerAccountProjection } from "./projections";
 import { internalMutation } from "../_generated/server";
 import { consumeBucket } from "../rate_limits/mutations";
 import { ensureGasAccounting } from "./accounting";
-import { requireGasConsoleAccess, requireGasFundsOwnerAccess } from "./authorization";
+import {
+  requireGasClassicFundsOwnerAccess,
+  requireGasConsoleAccess,
+  requireGasFundsOwnerAccess,
+} from "./authorization";
 import { TESTNET_BALANCE_FAILURE_REASONS } from "./balance";
 import { projectRelayerAccount, relayerAccountProjectionValidator } from "./projections";
 import { gasNetworkValidator, gasRelayerStatusValidator } from "./schema";
@@ -390,7 +394,7 @@ export const prepareFunding = internalMutation({
     }),
   ),
   handler: async (ctx, args) => {
-    const access = await requireGasConsoleAccess(ctx, args.projectId, "updateRelayer");
+    const access = await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     let amount: bigint;
     try {
       amount = parseStroopAmount(args.amountStroops);
@@ -426,7 +430,7 @@ export const storeFundingIntent = internalMutation({
   },
   returns: v.literal("stored"),
   handler: async (ctx, args) => {
-    const access = await requireGasConsoleAccess(ctx, args.projectId, "updateRelayer");
+    const access = await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     if (access.address !== args.sourceWallet) throw new Error("Funding source wallet changed");
     const requestId = normalizeGasRequestId(args.requestId);
     const amountStroops = parseStroopAmount(args.amountStroops);
@@ -485,7 +489,7 @@ export const claimFundingSubmission = internalMutation({
     v.object({ status: v.literal("ready"), intent: fundingIntentFactsValidator }),
   ),
   handler: async (ctx, args) => {
-    await requireGasConsoleAccess(ctx, args.projectId, "updateRelayer");
+    await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     const requestId = normalizeGasRequestId(args.requestId);
     const matches = await ctx.db
       .query("gasFundingIntents")
@@ -544,7 +548,7 @@ export const authorizeFundingSend = internalMutation({
   },
   returns: v.union(v.literal("authorized"), v.literal("already_verified"), v.literal("mismatch")),
   handler: async (ctx, args): Promise<"authorized" | "already_verified" | "mismatch"> => {
-    await requireGasConsoleAccess(ctx, args.projectId, "updateRelayer");
+    await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     const matches = await ctx.db
       .query("gasFundingIntents")
       .withIndex("by_project_id_and_request_id", (q) =>
@@ -827,7 +831,7 @@ export const createWithdrawalIntent = internalMutation({
     v.object({ status: v.literal("ready"), facts: withdrawalFactsValidator }),
   ),
   handler: async (ctx, args) => {
-    const access = await requireGasFundsOwnerAccess(ctx, args.projectId);
+    const access = await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     let amount: bigint;
     try {
       amount = parseStroopAmount(args.amountStroops);
@@ -902,7 +906,7 @@ export const pinWithdrawalConsent = internalMutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const access = await requireGasFundsOwnerAccess(ctx, args.projectId);
+    const access = await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     if (
       !/^[a-f0-9]{64}$/.test(args.consentDigest) ||
       !/^[a-f0-9]{64}$/.test(args.preparedConsentHash)
@@ -945,7 +949,7 @@ export const claimWithdrawalConsent = internalMutation({
     v.object({ status: v.literal("ready"), facts: withdrawalFactsValidator }),
   ),
   handler: async (ctx, args) => {
-    const access = await requireGasFundsOwnerAccess(ctx, args.projectId);
+    const access = await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     const matches = await ctx.db
       .query("gasWithdrawals")
       .withIndex("by_project_id_and_request_id", (q) =>
@@ -1001,7 +1005,7 @@ export const authorizeWithdrawal = internalMutation({
     v.object({ status: v.literal("ready_to_send") }),
   ),
   handler: async (ctx, args) => {
-    const access = await requireGasFundsOwnerAccess(ctx, args.projectId);
+    const access = await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     const matches = await ctx.db
       .query("gasWithdrawals")
       .withIndex("by_project_id_and_request_id", (q) =>
@@ -1084,7 +1088,7 @@ export const claimWithdrawalForSend = internalMutation({
     v.object({ status: v.literal("ready"), facts: withdrawalFactsValidator }),
   ),
   handler: async (ctx, args) => {
-    const access = await requireGasFundsOwnerAccess(ctx, args.projectId);
+    const access = await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     const matches = await ctx.db
       .query("gasWithdrawals")
       .withIndex("by_project_id_and_request_id", (q) =>
@@ -1142,7 +1146,7 @@ export const pinWithdrawalTransaction = internalMutation({
   },
   returns: v.union(v.literal("pinned"), v.literal("already_pinned"), v.literal("mismatch")),
   handler: async (ctx, args) => {
-    const access = await requireGasFundsOwnerAccess(ctx, args.projectId);
+    const access = await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     if (
       !/^[a-f0-9]{64}$/.test(args.transactionHash) ||
       args.signedTransactionXdr.length === 0 ||
@@ -1291,7 +1295,7 @@ export const cancelUnsentWithdrawal = internalMutation({
   args: { projectId: v.id("projects"), requestId: v.string() },
   returns: v.union(v.literal("cancelled"), v.literal("not_cancellable")),
   handler: async (ctx, args) => {
-    const access = await requireGasFundsOwnerAccess(ctx, args.projectId);
+    const access = await requireGasClassicFundsOwnerAccess(ctx, args.projectId);
     const matches = await ctx.db
       .query("gasWithdrawals")
       .withIndex("by_project_id_and_request_id", (q) =>

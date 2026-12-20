@@ -1,3 +1,4 @@
+import { assertValidAccountAddress, assertValidPublicKey } from "@repo/stellar/validation";
 import { v } from "convex/values";
 
 import type { Id } from "../_generated/dataModel";
@@ -68,8 +69,12 @@ export async function requireGasFundsOwnerAccess(
   const identity = await requireIdentity(ctx);
   const project = await ctx.db.get(projectId);
   if (!project) throw new Error("Project not found");
-  const address = String(identity.subject).trim().toUpperCase();
-  if (!/^G[A-Z2-7]{55}$/.test(address)) throw new Error("Unauthorized");
+  let address: string;
+  try {
+    address = assertValidAccountAddress(String(identity.subject));
+  } catch {
+    throw new Error("Unauthorized");
+  }
   if (
     project.ownerAddress !== address &&
     project.ownerTokenIdentifier !== identity.tokenIdentifier
@@ -77,6 +82,20 @@ export async function requireGasFundsOwnerAccess(
     throw new Error("Owner access required");
   }
   return { identity, project, address, role: "owner" as const };
+}
+
+/** Requires a classic Stellar wallet for operations that build wallet-signed payments. */
+export async function requireGasClassicFundsOwnerAccess(
+  ctx: QueryCtx | MutationCtx,
+  projectId: Id<"projects">,
+) {
+  const access = await requireGasFundsOwnerAccess(ctx, projectId);
+  try {
+    assertValidPublicKey(access.address);
+  } catch {
+    throw new Error("Unauthorized: a classic Stellar wallet is required for this operation");
+  }
+  return access;
 }
 
 /**

@@ -422,6 +422,77 @@ test("retired project owners retain a safe relayer funds view", async () => {
   });
 });
 
+test("smart account project owners can read Gas owner views but cannot prepare wallet funding", async () => {
+  const t = convexTest(schema, modules);
+  const projectId = await createProject(t);
+  const smartAccountTokenIdentifier = `http://localhost:3000|${CONTRACT_ID}`;
+  const smartAccountOwner = t.withIdentity({
+    subject: CONTRACT_ID,
+    issuer: "http://localhost:3000",
+    tokenIdentifier: smartAccountTokenIdentifier,
+  });
+  const unrelatedSmartAccount = t.withIdentity({
+    subject: SECOND_LINKED_CONTRACT_ID,
+    issuer: "http://localhost:3000",
+    tokenIdentifier: `http://localhost:3000|${SECOND_LINKED_CONTRACT_ID}`,
+  });
+
+  await t.run(async (ctx) => {
+    await ctx.db.patch(projectId, {
+      ownerAddress: CONTRACT_ID,
+      ownerTokenIdentifier: smartAccountTokenIdentifier,
+    });
+    await ctx.db.insert("relayerAccounts", {
+      projectId,
+      publicKey: RELAYER_PUBLIC_KEY,
+      network: GAS_NETWORK,
+      status: "active",
+      balanceStroops: 55_000_000n,
+      balanceUpdatedAt: NOW,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+
+  expect(
+    await smartAccountOwner.query(api.gas.queries.getManagedActivationReview, { projectId }),
+  ).toMatchObject({
+    dailyCapStroops: "100000000",
+    walletHourlyLimit: 100,
+    activeContractIds: [],
+    allowedContractIds: [],
+    policyEnabled: false,
+  });
+  await expect(
+    smartAccountOwner.query(api.gas.queries.getRelayerFundsForOwner, { projectId }),
+  ).resolves.toMatchObject({
+    projectName: `Gas Console ${OWNER.slice(1, 7)}`,
+    publicKey: RELAYER_PUBLIC_KEY,
+    balanceStroops: "55000000",
+  });
+  await expect(
+    smartAccountOwner.mutation(internal.gas.balance_internal.claimFaucetRequest, { projectId }),
+  ).resolves.toMatchObject({ status: "claimed", publicKey: RELAYER_PUBLIC_KEY });
+  await expect(
+    unrelatedSmartAccount.query(api.gas.queries.getRelayerFundsForOwner, { projectId }),
+  ).rejects.toThrow("Owner access required");
+  await expect(
+    smartAccountOwner.mutation(internal.gas.balance_internal.prepareFunding, {
+      projectId,
+      amountStroops: "10000000",
+    }),
+  ).rejects.toThrow("classic Stellar wallet is required");
+  await expect(
+    smartAccountOwner.mutation(internal.gas.balance_internal.createWithdrawalIntent, {
+      projectId,
+      requestId: "smart-account-withdrawal",
+      nonce: "smart-account-nonce",
+      amountStroops: "10000000",
+      expiresAt: NOW + 60_000,
+    }),
+  ).rejects.toThrow("classic Stellar wallet is required");
+});
+
 test("Testnet faucet claims are owner-scoped and a request cooldown survives uncertain responses", async () => {
   const t = convexTest(schema, modules);
   const owner = asWallet(t, OWNER);

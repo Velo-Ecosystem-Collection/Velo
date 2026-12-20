@@ -214,54 +214,67 @@ export function GasRelayerFunding({ projectId, role }: GasRelayerFundingProps) {
 
   return (
     <div className="grid gap-3 rounded-lg border border-border/70 p-4">
-      <div className="grid gap-1">
-        <h3 className="text-sm font-semibold">Fund with wallet</h3>
-        <p className="text-sm text-muted-foreground">
-          Funding creates the account when it is absent or sends native XLM when it already exists.
-          Your wallet signs the exact prepared Testnet transaction.
-        </p>
-      </div>
-      <div className="grid gap-2">
-        <Label htmlFor={`gas-funding-amount-${projectId}`}>Amount (XLM)</Label>
-        <Input
-          id={`gas-funding-amount-${projectId}`}
-          inputMode="decimal"
-          type="text"
-          value={amount}
-          onChange={(event) => setAmount(event.target.value)}
-          disabled={busy}
-          aria-describedby={`gas-funding-help-${projectId}`}
-        />
-        <p id={`gas-funding-help-${projectId}`} className="text-xs text-muted-foreground">
-          Account creation requires at least 1 XLM. The owner wallet pays the network fee.
-        </p>
-      </div>
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => void handlePrepare()}
-          disabled={busy || !wallet.address}
-        >
-          {busy && !unsignedXdr && !signedXdr ? "Preparing…" : "Prepare funding"}
-        </Button>
-        {unsignedXdr ? (
-          <Button type="button" onClick={() => void handleSignAndSubmit()} disabled={busy}>
-            <WalletIcon />
-            {busy ? "Waiting for wallet…" : "Sign and fund"}
-          </Button>
-        ) : null}
-        {signedXdr && status?.status === "submission_unknown" ? (
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => void handleRetrySameTransaction()}
-            disabled={busy}
-          >
-            Retry same transaction
-          </Button>
-        ) : null}
-      </div>
+      {wallet.identityType === "passkey_smart_account" ? (
+        <Alert>
+          <InfoIcon />
+          <AlertTitle>Wallet funding needs a classic Stellar wallet</AlertTitle>
+          <AlertDescription>
+            Your passkey smart account can manage this relayer and request Testnet faucet funds. To
+            fund it with a signed payment, connect a classic Stellar wallet.
+          </AlertDescription>
+        </Alert>
+      ) : (
+        <>
+          <div className="grid gap-1">
+            <h3 className="text-sm font-semibold">Fund with wallet</h3>
+            <p className="text-sm text-muted-foreground">
+              Funding creates the account when it is absent or sends native XLM when it already
+              exists. Your wallet signs the exact prepared Testnet transaction.
+            </p>
+          </div>
+          <div className="grid gap-2">
+            <Label htmlFor={`gas-funding-amount-${projectId}`}>Amount (XLM)</Label>
+            <Input
+              id={`gas-funding-amount-${projectId}`}
+              inputMode="decimal"
+              type="text"
+              value={amount}
+              onChange={(event) => setAmount(event.target.value)}
+              disabled={busy}
+              aria-describedby={`gas-funding-help-${projectId}`}
+            />
+            <p id={`gas-funding-help-${projectId}`} className="text-xs text-muted-foreground">
+              Account creation requires at least 1 XLM. The owner wallet pays the network fee.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void handlePrepare()}
+              disabled={busy || !wallet.address}
+            >
+              {busy && !unsignedXdr && !signedXdr ? "Preparing…" : "Prepare funding"}
+            </Button>
+            {unsignedXdr ? (
+              <Button type="button" onClick={() => void handleSignAndSubmit()} disabled={busy}>
+                <WalletIcon />
+                {busy ? "Waiting for wallet…" : "Sign and fund"}
+              </Button>
+            ) : null}
+            {signedXdr && status?.status === "submission_unknown" ? (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void handleRetrySameTransaction()}
+                disabled={busy}
+              >
+                Retry same transaction
+              </Button>
+            ) : null}
+          </div>
+        </>
+      )}
       <div className="grid gap-2 border-t border-border/70 pt-3">
         <div className="grid gap-1">
           <h4 className="text-sm font-semibold">Get Testnet funds</h4>

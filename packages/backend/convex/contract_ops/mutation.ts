@@ -7,6 +7,7 @@ import { contractOpsWarningSettingsValidator } from "./schema";
 
 const MAX_WARNING_THRESHOLD_LEDGERS = 1_000_000;
 const INITIAL_CHECK_DELAY_MS = 120_000;
+const LEGACY_ENROLLMENT_BATCH_SIZE = 25;
 
 export const updateWarningSettings = mutation({
   args: {
@@ -42,6 +43,27 @@ export const updateWarningSettings = mutation({
     const settings = { thresholdLedgers, revision: current.revision + 1 };
     await ctx.db.patch(args.projectId, { contractOpsWarningPolicy: settings });
     return settings;
+  },
+});
+
+/** Make one bounded batch of legacy trackers eligible for scheduled checking. */
+export const enrollLegacyTrackers = internalMutation({
+  args: {},
+  returns: v.object({ enrolled: v.number() }),
+  handler: async (ctx) => {
+    const trackers = await ctx.db
+      .query("contractOpsTrackers")
+      .withIndex("by_next_check_at", (q) => q.eq("nextCheckAt", undefined))
+      .take(LEGACY_ENROLLMENT_BATCH_SIZE);
+
+    if (trackers.length === 0) return { enrolled: 0 };
+
+    const nextCheckAt = Date.now() + INITIAL_CHECK_DELAY_MS;
+    for (const tracker of trackers) {
+      await ctx.db.patch(tracker._id, { nextCheckAt });
+    }
+
+    return { enrolled: trackers.length };
   },
 });
 

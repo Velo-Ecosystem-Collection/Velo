@@ -26,7 +26,7 @@ test("every public route method uses the shared telemetry boundary", () => {
       `${file} lacks route telemetry`,
     );
   }
-  assert.equal(methods, 31);
+  assert.equal(methods, 32);
   const convexIngress = readFileSync("../../packages/backend/convex/http.ts", "utf8");
   assert.doesNotMatch(convexIngress, /\/api\/webhooks\/pdax\/v1/);
   assert.match(convexIngress, /cache-control/);

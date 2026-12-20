@@ -263,6 +263,7 @@ function RelayerSummary({ relayer }: { relayer: GasRelayerSnapshot }) {
 
 function ProjectGasContent({ projectId }: ProjectGasProps) {
   const wallet = useWallet();
+  const [activeTab, setActiveTab] = useState("overview");
   const typedProjectId = projectId as Id<"projects">;
   const access = useQuery(
     api.playground_projects.queries.getMyAccess,
@@ -343,7 +344,7 @@ function ProjectGasContent({ projectId }: ProjectGasProps) {
 
       <GasIntegrationPromptCard />
 
-      <Tabs defaultValue="overview" className="min-w-0 gap-5">
+      <Tabs defaultValue="overview" onValueChange={setActiveTab} className="min-w-0 gap-5">
         <TabsList
           aria-label="Gas Station sections"
           className="grid w-full grid-cols-3 group-data-[orientation=horizontal]/tabs:h-auto"
@@ -402,7 +403,11 @@ function ProjectGasContent({ projectId }: ProjectGasProps) {
         </TabsContent>
 
         <TabsContent value="activity" forceMount className="grid gap-6">
-          <GasTelemetry projectId={typedProjectId} policy={policy} />
+          <GasTelemetry
+            projectId={typedProjectId}
+            policy={policy}
+            isActive={activeTab === "activity"}
+          />
           <GasActivity projectId={typedProjectId} />
         </TabsContent>
 

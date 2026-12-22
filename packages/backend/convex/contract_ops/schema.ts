@@ -32,6 +32,7 @@ const contractOpsTracker = defineTable({
       attemptedAt: v.number(),
     }),
   ),
+  consecutiveUnavailable: v.optional(v.number()),
   refreshLease: v.optional(
     v.object({
       token: v.string(),

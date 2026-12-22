@@ -470,6 +470,138 @@ test("refresh merge preserves regressed readings and rejects code with a mismatc
   expect(tracker?.latestAttempt?.outcome).toBe("instance_only");
 });
 
+test("scheduled worker processes no more than twelve due trackers", async () => {
+  const t = convexTest(schema, modules);
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-22T00:00:00.000Z"));
+  for (let index = 0; index < 13; index += 1) {
+    const target = await createTarget(t);
+    const trackerId = await asWallet(t, OWNER).mutation(
+      internal.contract_ops.mutation.startTracking,
+      target,
+    );
+    await t.run((ctx) => ctx.db.patch(trackerId, { nextCheckAt: Date.now() - 1 }));
+  }
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+
+  const result = await t.action(internal.contract_ops.action.runScheduledChecks, {});
+
+  expect(result).toEqual({
+    selected: 12,
+    completed: 12,
+    partialOrUnavailable: 0,
+    skipped: 0,
+    failed: 0,
+  });
+  expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(12);
+  const stillDue = await t.run((ctx) =>
+    ctx.db
+      .query("contractOpsTrackers")
+      .withIndex("by_next_check_at", (q) => q.lte("nextCheckAt", Date.now()))
+      .collect(),
+  );
+  expect(stillDue).toHaveLength(1);
+});
+
+test("scheduled worker keeps at most three reads in flight and skips ineligible targets", async () => {
+  const t = convexTest(schema, modules);
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-22T00:00:00.000Z"));
+  for (let index = 0; index < 4; index += 1) {
+    const target = await createTarget(t);
+    const trackerId = await asWallet(t, OWNER).mutation(
+      internal.contract_ops.mutation.startTracking,
+      target,
+    );
+    await t.run((ctx) => ctx.db.patch(trackerId, { nextCheckAt: Date.now() - 1 }));
+  }
+  const retiredTarget = await createTarget(t);
+  const retiredTrackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    retiredTarget,
+  );
+  const inactiveTarget = await createTarget(t);
+  const inactiveTrackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    inactiveTarget,
+  );
+  await t.run(async (ctx) => {
+    await ctx.db.patch(retiredTarget.projectId, { retiredAt: Date.now() });
+    await ctx.db.patch(inactiveTarget.projectContractId, { status: "stale" });
+    await ctx.db.patch(retiredTrackerId, { nextCheckAt: Date.now() - 1 });
+    await ctx.db.patch(inactiveTrackerId, { nextCheckAt: Date.now() - 1 });
+  });
+
+  const releases: Array<(result: TestnetContractOpsTtlResult) => void> = [];
+  vi.mocked(readTestnetContractOpsTtl).mockImplementation(
+    () => new Promise((resolve) => releases.push(resolve)),
+  );
+  const pending = t.action(internal.contract_ops.action.runScheduledChecks, {});
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(3));
+  expect(releases).toHaveLength(3);
+  for (const release of releases.splice(0)) {
+    release({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  }
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(4));
+  releases[0]?.({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+
+  expect(await pending).toEqual({
+    selected: 6,
+    completed: 4,
+    partialOrUnavailable: 0,
+    skipped: 2,
+    failed: 0,
+  });
+  expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(4);
+});
+
+test("scheduled worker applies bounded unavailable backoff and resets after recovery", async () => {
+  const t = convexTest(schema, modules);
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-22T00:00:00.000Z"));
+  const target = await createTarget(t);
+  const trackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    target,
+  );
+  await t.run((ctx) => ctx.db.patch(trackerId, { nextCheckAt: Date.now() }));
+
+  setReading({ ok: false, reason: "timeout" });
+  await t.action(internal.contract_ops.action.runScheduledChecks, {});
+  let tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
+  expect(tracker?.consecutiveUnavailable).toBe(1);
+  expect(tracker?.nextCheckAt).toBe(Date.now() + 120_000);
+
+  await vi.advanceTimersByTimeAsync(120_000);
+  setReading({ ok: false, reason: "timeout" });
+  await t.action(internal.contract_ops.action.runScheduledChecks, {});
+  tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
+  expect(tracker?.consecutiveUnavailable).toBe(2);
+  expect(tracker?.nextCheckAt).toBe(Date.now() + 240_000);
+
+  await vi.advanceTimersByTimeAsync(240_000);
+  setReading({ ok: false, reason: "timeout" });
+  await t.action(internal.contract_ops.action.runScheduledChecks, {});
+  tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
+  expect(tracker?.consecutiveUnavailable).toBe(3);
+  expect(tracker?.nextCheckAt).toBe(Date.now() + 300_000);
+
+  await vi.advanceTimersByTimeAsync(300_000);
+  setReading({ ok: false, reason: "timeout" });
+  await t.action(internal.contract_ops.action.runScheduledChecks, {});
+  tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
+  expect(tracker?.consecutiveUnavailable).toBe(4);
+  expect(tracker?.nextCheckAt).toBe(Date.now() + 300_000);
+
+  await vi.advanceTimersByTimeAsync(300_000);
+  setReading({ ok: true, outcome: "instance_only", instance: OBSERVATION });
+  await t.action(internal.contract_ops.action.runScheduledChecks, {});
+  tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
+  expect(tracker?.consecutiveUnavailable).toBe(0);
+  expect(tracker?.latestAttempt?.outcome).toBe("instance_only");
+  expect(tracker?.nextCheckAt).toBe(Date.now() + 120_000);
+});
+
 test("a late refresh is discarded after editor access is revoked", async () => {
   const t = convexTest(schema, modules);
   const target = await createTarget(t);

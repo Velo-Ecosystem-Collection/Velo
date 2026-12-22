@@ -4,7 +4,7 @@ import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 
-import { internalMutation } from "../_generated/server";
+import { internalMutation, internalQuery } from "../_generated/server";
 import { requireProjectRole } from "../playground_projects/helpers";
 import { consumeBucket } from "../rate_limits/mutations";
 import { contractOpsAttemptOutcomeValidator, contractOpsObservationValidator } from "./schema";
@@ -13,6 +13,8 @@ const REFRESH_COOLDOWN_MS = 30_000;
 const REFRESH_MAX_AGE_MS = 20_000;
 const REFRESH_LEASE_MS = 20_000;
 const INITIAL_CHECK_DELAY_MS = 120_000;
+const SECOND_FAILURE_DELAY_MS = 240_000;
+const MAX_FAILURE_DELAY_MS = 300_000;
 
 const claimResultValidator = v.union(
   v.object({
@@ -44,11 +46,28 @@ const scheduledClaimResultValidator = v.union(
     status: v.literal("claimed"),
     trackerId: v.id("contractOpsTrackers"),
     leaseToken: v.string(),
+    contractId: v.string(),
   }),
   v.object({ status: v.literal("busy") }),
   v.object({ status: v.literal("not_due") }),
-  v.object({ status: v.literal("unavailable") }),
+  v.object({ status: v.literal("skipped") }),
 );
+
+/** Return the oldest due trackers up to the bounded worker limit. */
+export const selectDueTrackers = internalQuery({
+  args: { now: v.number(), limit: v.number() },
+  returns: v.array(v.id("contractOpsTrackers")),
+  handler: async (ctx, args) => {
+    const limit = Math.max(1, Math.min(Math.floor(args.limit), 12));
+    const trackers = await ctx.db
+      .query("contractOpsTrackers")
+      .withIndex("by_next_check_at", (q) =>
+        q.gt("nextCheckAt", undefined).lte("nextCheckAt", args.now),
+      )
+      .take(limit);
+    return trackers.map((tracker) => tracker._id);
+  },
+});
 
 function refreshScopeKey(projectId: Id<"projects">): string {
   return `contractops:refresh:${projectId}`;
@@ -215,7 +234,7 @@ export const claimScheduledRefresh = internalMutation({
   returns: scheduledClaimResultValidator,
   handler: async (ctx, args) => {
     const tracker = await ctx.db.get("contractOpsTrackers", args.trackerId);
-    if (!tracker || tracker.network !== "testnet") return { status: "unavailable" as const };
+    if (!tracker || tracker.network !== "testnet") return { status: "skipped" as const };
     const now = Date.now();
     if (tracker.nextCheckAt === undefined || tracker.nextCheckAt > now) {
       return { status: "not_due" as const };
@@ -233,11 +252,17 @@ export const claimScheduledRefresh = internalMutation({
       link.status !== "active" ||
       link.contractId !== tracker.contractId
     ) {
-      return { status: "unavailable" as const };
+      await ctx.db.patch(tracker._id, { nextCheckAt: now + INITIAL_CHECK_DELAY_MS });
+      return { status: "skipped" as const };
     }
     const lease = await claimTrackerRefresh(ctx, tracker, link.updatedAt, "scheduled", now);
     if (lease.status !== "claimed") return lease;
-    return { status: "claimed" as const, trackerId: lease.trackerId, leaseToken: lease.token };
+    return {
+      status: "claimed" as const,
+      trackerId: lease.trackerId,
+      leaseToken: lease.token,
+      contractId: tracker.contractId,
+    };
   },
 });
 
@@ -408,9 +433,22 @@ export const completeRefresh = internalMutation({
       code = undefined;
     }
     const outcome = outcomeAfterMerge(args.outcome, instance !== undefined, code !== undefined);
+    const scheduled = lease.source === "scheduled";
+    const consecutiveUnavailable =
+      outcome === "unavailable" ? (tracker.consecutiveUnavailable ?? 0) + 1 : 0;
+    const nextCheckAt =
+      outcome === "unavailable"
+        ? now +
+          (consecutiveUnavailable === 1
+            ? INITIAL_CHECK_DELAY_MS
+            : consecutiveUnavailable === 2
+              ? SECOND_FAILURE_DELAY_MS
+              : MAX_FAILURE_DELAY_MS)
+        : now + INITIAL_CHECK_DELAY_MS;
     await ctx.db.patch(tracker._id, {
       latestAttempt: { outcome, attemptedAt: lease.claimedAt },
       refreshLease: undefined,
+      ...(scheduled ? { consecutiveUnavailable, nextCheckAt } : {}),
       ...(instance ? { lastGoodInstance: instance } : {}),
       ...(code ? { lastGoodCode: code } : {}),
       updatedAt: now,

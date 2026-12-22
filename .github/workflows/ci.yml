@@ -78,6 +78,19 @@ jobs:
       - name: Benchmark Harness Smoke Test
         run: pnpm benchmark:smoke
 
+      - name: Run ContractOps Browser Suite
+        id: contractops_browser
+        run: pnpm --filter web test:e2e:contractops
+
+      - name: Upload ContractOps Browser Failure Artifacts
+        if: ${{ failure() && steps.contractops_browser.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: contractops-playwright-failure-artifacts
+          path: apps/web/playwright-report/contractops-test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
   test-rust:
     name: Smart Contract Tests
     runs-on: ubuntu-latest

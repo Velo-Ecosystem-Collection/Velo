@@ -108,6 +108,12 @@ type ContractOpsFixtureTracker = {
   projectContractId: string;
   contractId: string;
   network: "testnet";
+  linkEligible: boolean;
+  warningEvaluationPending: boolean;
+  warnings: {
+    instance?: { state: "active"; firstLowAt: number; lastLowAt: number; currentUntil: number };
+    code?: { state: "active"; firstLowAt: number; lastLowAt: number; currentUntil: number };
+  };
   latestAttempt?: {
     outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported";
     attemptedAt: number;
@@ -425,7 +431,7 @@ export class GasFixtureStore {
     { thresholdLedgers: number | null; revision: number }
   > = {
     "project-gas-owner": { thresholdLedgers: null, revision: 0 },
-    "project-gas-member": { thresholdLedgers: 800, revision: 1 },
+    "project-gas-member": { thresholdLedgers: 20_000, revision: 1 },
   };
   private connectionCount = 1;
   private isConnected = this.config.session !== "disconnected";
@@ -476,7 +482,7 @@ export class GasFixtureStore {
     this.contractOpsRefreshCount = 0;
     this.contractOpsWarningSettings = {
       "project-gas-owner": { thresholdLedgers: null, revision: 0 },
-      "project-gas-member": { thresholdLedgers: 800, revision: 1 },
+      "project-gas-member": { thresholdLedgers: 20_000, revision: 1 },
     };
     this.queries.clear();
     this.pagination.clear();
@@ -1094,6 +1100,25 @@ export class GasFixtureStore {
       projectContractId: `project-contract-${projectId}-${index}`,
       contractId: index % 2 === 0 ? VALID_CONTRACT_ID : SECOND_VALID_CONTRACT_ID,
       network: "testnet" as const,
+      linkEligible: index !== 2,
+      warningEvaluationPending: index === 1,
+      warnings:
+        index === 0
+          ? {
+              instance: {
+                state: "active" as const,
+                firstLowAt: OBSERVED_AT,
+                lastLowAt: OBSERVED_AT,
+                currentUntil: OBSERVED_AT + 5 * 60_000,
+              },
+              code: {
+                state: "active" as const,
+                firstLowAt: OBSERVED_AT,
+                lastLowAt: OBSERVED_AT,
+                currentUntil: OBSERVED_AT + 5 * 60_000,
+              },
+            }
+          : {},
       latestAttempt: { outcome: "success" as const, attemptedAt: OBSERVED_AT },
       lastGoodInstance: {
         liveUntilLedgerSeq: 1_010_000 + index,
@@ -1117,9 +1142,19 @@ export class GasFixtureStore {
         projectContractId: "project-contract-project-gas-owner-active",
         contractId: VALID_CONTRACT_ID,
         network: "testnet",
+        linkEligible: true,
+        warningEvaluationPending: false,
+        warnings: {
+          instance: {
+            state: "active",
+            firstLowAt: Date.now(),
+            lastLowAt: Date.now(),
+            currentUntil: Date.now() + 5 * 60_000,
+          },
+        },
         latestAttempt: { outcome: "success", attemptedAt: Date.now() },
         lastGoodInstance: {
-          liveUntilLedgerSeq: 1_010_000,
+          liveUntilLedgerSeq: 1_000_100,
           observedLedger: 1_000_000,
           observedAt: Date.now(),
           wasmHash: INNER_HASH,
@@ -1142,13 +1177,21 @@ export class GasFixtureStore {
         if (this.contractOpsRefreshCount === 0) {
           tracker.latestAttempt = { outcome: "instance_only", attemptedAt };
           tracker.lastGoodInstance = {
-            liveUntilLedgerSeq: 1_011_000,
+            liveUntilLedgerSeq: 1_001_100,
             observedLedger: 1_001_000,
             observedAt: attemptedAt,
             wasmHash: INNER_HASH,
           };
+          if (tracker.warnings.instance) {
+            tracker.warnings.instance = {
+              ...tracker.warnings.instance,
+              lastLowAt: attemptedAt,
+              currentUntil: attemptedAt + 5 * 60_000,
+            };
+          }
         } else {
           tracker.latestAttempt = { outcome: "unavailable", attemptedAt };
+          tracker.warnings = {};
         }
         this.contractOpsRefreshCount += 1;
         this.notify();

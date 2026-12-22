@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   CONTRACT_OPS_FRESHNESS_MS,
   getContractOpsObservationStatus,
+  isContractOpsWarningCurrent,
   type ContractOpsObservation,
 } from "./contract-ops-observations.ts";
 
@@ -75,4 +76,12 @@ test("shows unknown when an observation has not been recorded", () => {
     getContractOpsObservationStatus("instance", undefined, undefined, observedAt),
     "unknown",
   );
+});
+
+test("expires a warning at its exclusive current visibility deadline", () => {
+  const warning = { state: "active" as const, currentUntil: observedAt + 300_000 };
+
+  assert.equal(isContractOpsWarningCurrent(warning, warning.currentUntil - 1), true);
+  assert.equal(isContractOpsWarningCurrent(warning, warning.currentUntil), false);
+  assert.equal(isContractOpsWarningCurrent(undefined, observedAt), false);
 });

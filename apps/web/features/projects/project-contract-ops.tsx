@@ -25,11 +25,13 @@ import Link from "next/link";
 import { Component, type ErrorInfo, type ReactNode, useEffect, useRef, useState } from "react";
 
 import type { Id } from "@repo/backend/convex/_generated/dataModel";
+import type { FunctionReturnType } from "convex/server";
 
 import {
   CONTRACT_OPS_FRESHNESS_MS,
   formatContractOpsObservedAt,
   getContractOpsObservationStatus,
+  isContractOpsWarningCurrent,
   type ContractOpsEntry,
   type ContractOpsObservation,
 } from "./contract-ops-observations";
@@ -143,17 +145,23 @@ const observationStatusCopy = {
   low_ttl: "Low TTL",
 } as const;
 
+type ContractOpsTracker = FunctionReturnType<
+  typeof api.contract_ops.query.listByProject
+>["page"][number];
+
 function ContractOpsObservationRow({
   trackerId,
   entry,
   observation,
   outcome,
+  warning,
   now,
 }: {
   trackerId: Id<"contractOpsTrackers">;
   entry: ContractOpsEntry;
   observation: ContractOpsObservation | undefined;
   outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported" | undefined;
+  warning: ContractOpsTracker["warnings"]["instance"];
   now: number;
 }) {
   const title = entry === "instance" ? "Contract instance" : "WASM code";
@@ -182,6 +190,9 @@ function ContractOpsObservationRow({
         >
           {observationStatusCopy[status]}
         </Badge>
+        {isContractOpsWarningCurrent(warning, now) ? (
+          <Badge variant="warning">Low TTL warning</Badge>
+        ) : null}
       </div>
       {historical && observation ? (
         <p className="text-sm text-muted-foreground">
@@ -232,16 +243,7 @@ function ContractOpsTrackerCard({
   onRefresh,
   onUntrack,
 }: {
-  tracker: {
-    trackerId: Id<"contractOpsTrackers">;
-    contractId: string;
-    latestAttempt?: {
-      outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported";
-      attemptedAt: number;
-    };
-    lastGoodInstance?: ContractOpsObservation;
-    lastGoodCode?: ContractOpsObservation;
-  };
+  tracker: ContractOpsTracker;
   now: number;
   canManage: boolean;
   busy: boolean;
@@ -298,6 +300,21 @@ function ContractOpsTrackerCard({
           </div>
         ) : null}
       </div>
+      {!tracker.linkEligible ? (
+        <Alert>
+          <AlertCircleIcon />
+          <AlertTitle>Registry link unavailable</AlertTitle>
+          <AlertDescription>
+            Current warnings are hidden. Saved TTL readings are historical until the active Registry
+            link is restored.
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      {tracker.linkEligible && tracker.warningEvaluationPending ? (
+        <p className="text-sm text-muted-foreground" aria-live="polite">
+          Threshold evaluation pending. The current warning setting will apply after the next check.
+        </p>
+      ) : null}
       {outcome === "unavailable" && tracker.latestAttempt ? (
         <Alert variant="destructive">
           <AlertCircleIcon />
@@ -316,14 +333,16 @@ function ContractOpsTrackerCard({
           trackerId={tracker.trackerId}
           entry="instance"
           observation={tracker.lastGoodInstance}
-          outcome={outcome}
+          outcome={tracker.linkEligible ? outcome : undefined}
+          warning={tracker.warnings.instance}
           now={now}
         />
         <ContractOpsObservationRow
           trackerId={tracker.trackerId}
           entry="code"
           observation={tracker.lastGoodCode}
-          outcome={outcome}
+          outcome={tracker.linkEligible ? outcome : undefined}
+          warning={tracker.warnings.code}
           now={now}
         />
       </div>

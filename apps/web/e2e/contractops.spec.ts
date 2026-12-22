@@ -111,9 +111,14 @@ test.describe("ContractOps project route", () => {
     await expect(page.getByRole("button", { name: /Refresh/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Untrack contract/ })).toHaveCount(0);
     await expect(
-      page.getByText("Warn when remaining TTL is at or below 800 ledgers."),
+      page.getByText("Warn when remaining TTL is at or below 20,000 ledgers."),
     ).toBeVisible();
     await expect(page.getByLabel("Warn when remaining TTL is at or below")).toHaveCount(0);
+    const firstTracker = page
+      .getByRole("list", { name: "Tracked Testnet contracts" })
+      .getByRole("listitem")
+      .first();
+    await expect(firstTracker.getByText("Low TTL warning")).toHaveCount(2);
   });
 
   test("saves and clears an integer TTL threshold with validation and pending feedback", async ({
@@ -256,6 +261,7 @@ test.describe("ContractOps project route", () => {
     await expect(tracker).toHaveCount(1);
     const instance = tracker.getByRole("region", { name: "Contract instance" });
     const code = tracker.getByRole("region", { name: "WASM code" });
+    await expect(tracker.getByText("Low TTL warning")).toHaveCount(1);
     await expect(instance.getByText("Live at last read")).toBeVisible();
     await expect(code.getByText("Live at last read")).toBeVisible();
 
@@ -272,6 +278,7 @@ test.describe("ContractOps project route", () => {
     await expect(refreshButton).toBeDisabled();
     await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), refreshName);
     await expect(instance.getByText("Live at last read")).toBeVisible();
+    await expect(tracker.getByText("Low TTL warning")).toHaveCount(1);
     await expect(code.getByText("Unknown")).toBeVisible();
     await expect(code.getByText("Last known reading.")).toBeVisible();
     await expect(code.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true })).toBeVisible();
@@ -345,6 +352,7 @@ test.describe("ContractOps project route", () => {
     await expect(instance.getByText("Live at last read")).toBeVisible();
     await expect(code.getByText("Live at last read")).toBeVisible();
     await expect(instance.getByText("1,010,000")).toBeVisible();
+    await expect(page.getByText("Low TTL warning")).toHaveCount(2);
     await expect(instance.getByText("1,000,000")).toBeVisible();
     await expect(instance.getByText("10,000", { exact: true })).toBeVisible();
     await expect(
@@ -356,11 +364,26 @@ test.describe("ContractOps project route", () => {
     ).length;
     await page.clock.fastForward(5 * 60 * 1_000);
     await expect(instance.getByText("Stale")).toBeVisible();
+    await expect(page.getByText("Low TTL warning")).toHaveCount(0);
     await expect(instance.getByText("Last known reading.")).toBeVisible();
     const trackerReadsAfterExpiry = (await fixtureCalls(page)).filter(
       (call) => call.functionName === "contract_ops/query:listByProject",
     ).length;
     expect(trackerReadsAfterExpiry).toBe(trackerReadsBeforeExpiry);
+  });
+
+  test("shows pending evaluation and hides warnings for inactive Registry links", async ({
+    page,
+  }) => {
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const trackers = page
+      .getByRole("list", { name: "Tracked Testnet contracts" })
+      .getByRole("listitem");
+
+    await expect(trackers.nth(1)).toContainText("Threshold evaluation pending");
+    await expect(trackers.nth(2)).toContainText("Registry link unavailable");
+    await expect(trackers.nth(2).getByText("Unknown")).toHaveCount(2);
+    await expect(trackers.nth(2).getByText("Low TTL warning")).toHaveCount(0);
   });
 
   test("shows an empty state only after the authorized tracker read completes", async ({
@@ -447,7 +470,7 @@ test.describe("ContractOps project route", () => {
     await page.goto(memberProjectUrl);
     await expect(page.getByText("Member-only Gas Project")).toBeVisible();
     await expect(
-      page.getByText("Warn when remaining TTL is at or below 800 ledgers."),
+      page.getByText("Warn when remaining TTL is at or below 20,000 ledgers."),
     ).toBeVisible();
     await expect(
       page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),

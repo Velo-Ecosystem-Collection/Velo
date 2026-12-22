@@ -32,6 +32,15 @@ const contractOpsTracker = defineTable({
       attemptedAt: v.number(),
     }),
   ),
+  refreshLease: v.optional(
+    v.object({
+      token: v.string(),
+      source: v.union(v.literal("manual"), v.literal("scheduled")),
+      claimedAt: v.number(),
+      expiresAt: v.number(),
+      projectContractUpdatedAt: v.number(),
+    }),
+  ),
   lastGoodInstance: v.optional(contractOpsObservationValidator),
   lastGoodCode: v.optional(contractOpsObservationValidator),
   createdAt: v.number(),

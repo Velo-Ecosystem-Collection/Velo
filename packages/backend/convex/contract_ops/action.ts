@@ -128,7 +128,7 @@ export const refresh = action({
       return { status: authorizationFailure(error) ? "unauthorized" : "unavailable" };
     }
     if (claim.status !== "claimed") return claim;
-    if (claim.mode !== "refresh") return { status: "unavailable" };
+    if (claim.mode !== "refresh" || !claim.leaseToken) return { status: "unavailable" };
     const target: ClaimedTarget = {
       projectContractId: claim.projectContractId,
       contractId: claim.contractId,
@@ -137,10 +137,8 @@ export const refresh = action({
     };
     const reading = await observe(target.contractId);
     const completed = await ctx.runMutation(internal.contract_ops.action_internal.completeRefresh, {
-      projectId: args.projectId,
-      ...target,
       trackerId: claim.trackerId,
-      trackerUpdatedAt: claim.trackerUpdatedAt,
+      leaseToken: claim.leaseToken,
       outcome: safeReaderOutcome(reading).outcome,
       instance: reading.ok ? storedObservation(reading.instance) : undefined,
       code: reading.ok ? storedObservation(reading.code) : undefined,

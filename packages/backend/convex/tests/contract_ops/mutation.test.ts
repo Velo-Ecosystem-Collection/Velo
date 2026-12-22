@@ -251,13 +251,8 @@ test("enrollment preserves observations and an in-flight refresh completion fenc
   const completion = await asWallet(t, OWNER).mutation(
     internal.contract_ops.action_internal.completeRefresh,
     {
-      projectId,
-      projectContractId: claim.projectContractId,
-      contractId: claim.contractId,
-      projectContractUpdatedAt: claim.projectContractUpdatedAt,
       trackerId,
-      trackerUpdatedAt: claim.trackerUpdatedAt,
-      claimedAt: claim.claimedAt,
+      leaseToken: claim.leaseToken,
       outcome: "success",
       instance: {
         liveUntilLedgerSeq: 130,

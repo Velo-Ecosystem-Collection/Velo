@@ -28,6 +28,12 @@ const OBSERVATION = {
   observedAt: 1_797_494_400_000,
   wasmHash: "a".repeat(64),
 };
+const STORED_OBSERVATION = {
+  liveUntilLedgerSeq: OBSERVATION.liveUntilLedgerSeq,
+  observedLedger: OBSERVATION.observedLedger,
+  observedAt: OBSERVATION.observedAt,
+  wasmHash: OBSERVATION.wasmHash,
+};
 
 function asWallet(t: ReturnType<typeof convexTest>, address: string) {
   return t.withIdentity({
@@ -294,6 +300,174 @@ test("cooldown is shared across operators and a late refresh cannot restore an u
   expect(
     await t.run((ctx) => ctx.db.get("projectContracts", target.projectContractId)),
   ).not.toBeNull();
+});
+
+test("scheduled and manual refreshes share one fenced tracker lease", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  const trackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    target,
+  );
+  await t.run(async (ctx) => {
+    await ctx.db.patch(trackerId, { nextCheckAt: Date.now() - 1 });
+  });
+
+  const scheduled = await t.mutation(internal.contract_ops.action_internal.claimScheduledRefresh, {
+    trackerId,
+  });
+  expect(scheduled.status).toBe("claimed");
+  if (scheduled.status !== "claimed") throw new Error("Expected scheduled lease");
+
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  expect(
+    await asWallet(t, OWNER).action(api.contract_ops.action.refresh, {
+      projectId: target.projectId,
+      trackerId,
+    }),
+  ).toMatchObject({ status: "cooldown" });
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+
+  const staleTokenCompletion = await t.mutation(
+    internal.contract_ops.action_internal.completeRefresh,
+    {
+      trackerId,
+      leaseToken: "different-claim",
+      outcome: "success",
+      instance: STORED_OBSERVATION,
+      code: STORED_OBSERVATION,
+    },
+  );
+  expect(staleTokenCompletion).toEqual({ status: "stale" });
+
+  const completed = await t.mutation(internal.contract_ops.action_internal.completeRefresh, {
+    trackerId,
+    leaseToken: scheduled.leaseToken,
+    outcome: "success",
+    instance: STORED_OBSERVATION,
+    code: STORED_OBSERVATION,
+  });
+  expect(completed).toEqual({ status: "completed", trackerId });
+  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
+  expect(tracker?.refreshLease).toBeUndefined();
+  expect(tracker?.lastGoodInstance?.observedLedger).toBe(OBSERVATION.observedLedger);
+});
+
+test("a scheduled lease can be replaced at expiry and rejects the prior completion", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  const trackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    target,
+  );
+  await t.run(async (ctx) => {
+    await ctx.db.patch(trackerId, { nextCheckAt: Date.now() - 1 });
+  });
+
+  const first = await t.mutation(internal.contract_ops.action_internal.claimScheduledRefresh, {
+    trackerId,
+  });
+  expect(first.status).toBe("claimed");
+  if (first.status !== "claimed") throw new Error("Expected first lease");
+  await t.run(async (ctx) => {
+    const tracker = await ctx.db.get("contractOpsTrackers", trackerId);
+    if (!tracker?.refreshLease) throw new Error("Missing tracker lease");
+    await ctx.db.patch(trackerId, {
+      refreshLease: { ...tracker.refreshLease, expiresAt: Date.now() },
+    });
+  });
+
+  const second = await t.mutation(internal.contract_ops.action_internal.claimScheduledRefresh, {
+    trackerId,
+  });
+  expect(second.status).toBe("claimed");
+  if (second.status !== "claimed") throw new Error("Expected replacement lease");
+  expect(second.leaseToken).not.toBe(first.leaseToken);
+  expect(
+    await t.mutation(internal.contract_ops.action_internal.completeRefresh, {
+      trackerId,
+      leaseToken: first.leaseToken,
+      outcome: "success",
+      instance: STORED_OBSERVATION,
+      code: STORED_OBSERVATION,
+    }),
+  ).toEqual({ status: "stale" });
+});
+
+test("a manual refresh lease blocks scheduled dispatch until manual completion", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  const trackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    target,
+  );
+  await t.run(async (ctx) => {
+    await ctx.db.patch(trackerId, { nextCheckAt: Date.now() - 1 });
+  });
+  let releaseReading: ((result: TestnetContractOpsTtlResult) => void) | undefined;
+  vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(
+    new Promise((resolve) => {
+      releaseReading = resolve;
+    }),
+  );
+
+  const pendingRefresh = asWallet(t, OWNER).action(api.contract_ops.action.refresh, {
+    projectId: target.projectId,
+    trackerId,
+  });
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(1));
+  expect(
+    await t.mutation(internal.contract_ops.action_internal.claimScheduledRefresh, { trackerId }),
+  ).toEqual({ status: "busy" });
+
+  releaseReading?.({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  expect(await pendingRefresh).toEqual({ status: "refreshed", trackerId });
+  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
+  expect(tracker?.refreshLease).toBeUndefined();
+});
+
+test("refresh merge preserves regressed readings and rejects code with a mismatched WASM hash", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  const trackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    target,
+  );
+  await t.run(async (ctx) => {
+    await ctx.db.patch(trackerId, {
+      lastGoodInstance: STORED_OBSERVATION,
+      lastGoodCode: { ...STORED_OBSERVATION, observedLedger: 210 },
+      nextCheckAt: Date.now() - 1,
+    });
+  });
+  const claim = await t.mutation(internal.contract_ops.action_internal.claimScheduledRefresh, {
+    trackerId,
+  });
+  if (claim.status !== "claimed") throw new Error("Expected scheduled lease");
+  const newerInstance = {
+    ...STORED_OBSERVATION,
+    observedLedger: 220,
+    liveUntilLedgerSeq: 260,
+    wasmHash: "b".repeat(64),
+  };
+  const mismatchedCode = {
+    ...STORED_OBSERVATION,
+    observedLedger: 220,
+    liveUntilLedgerSeq: 270,
+  };
+  expect(
+    await t.mutation(internal.contract_ops.action_internal.completeRefresh, {
+      trackerId,
+      leaseToken: claim.leaseToken,
+      outcome: "success",
+      instance: newerInstance,
+      code: mismatchedCode,
+    }),
+  ).toEqual({ status: "completed", trackerId });
+  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", trackerId));
+  expect(tracker?.lastGoodInstance).toEqual(newerInstance);
+  expect(tracker?.lastGoodCode).toEqual({ ...STORED_OBSERVATION, observedLedger: 210 });
+  expect(tracker?.latestAttempt?.outcome).toBe("instance_only");
 });
 
 test("a late refresh is discarded after editor access is revoked", async () => {

@@ -1,7 +1,7 @@
 import { assertValidContractId } from "@repo/stellar/validation";
 import { v } from "convex/values";
 
-import type { Id } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 
 import { internalMutation } from "../_generated/server";
@@ -11,6 +11,7 @@ import { contractOpsAttemptOutcomeValidator, contractOpsObservationValidator } f
 
 const REFRESH_COOLDOWN_MS = 30_000;
 const REFRESH_MAX_AGE_MS = 20_000;
+const REFRESH_LEASE_MS = 20_000;
 const INITIAL_CHECK_DELAY_MS = 120_000;
 
 const claimResultValidator = v.union(
@@ -31,9 +32,21 @@ const claimResultValidator = v.union(
     projectContractUpdatedAt: v.number(),
     trackerId: v.id("contractOpsTrackers"),
     trackerUpdatedAt: v.number(),
+    leaseToken: v.optional(v.string()),
   }),
   v.object({ status: v.literal("already_tracked"), trackerId: v.id("contractOpsTrackers") }),
   v.object({ status: v.literal("cooldown"), retryAfterMs: v.number() }),
+  v.object({ status: v.literal("unavailable") }),
+);
+
+const scheduledClaimResultValidator = v.union(
+  v.object({
+    status: v.literal("claimed"),
+    trackerId: v.id("contractOpsTrackers"),
+    leaseToken: v.string(),
+  }),
+  v.object({ status: v.literal("busy") }),
+  v.object({ status: v.literal("not_due") }),
   v.object({ status: v.literal("unavailable") }),
 );
 
@@ -72,6 +85,33 @@ async function claimRefresh(
         status: "cooldown" as const,
         retryAfterMs: bucket.retryAfterMs,
       };
+}
+
+function leaseToken() {
+  return crypto.randomUUID();
+}
+
+async function claimTrackerRefresh(
+  ctx: MutationCtx,
+  tracker: Doc<"contractOpsTrackers">,
+  projectContractUpdatedAt: number,
+  source: "manual" | "scheduled",
+  now: number,
+) {
+  if (tracker.refreshLease && tracker.refreshLease.expiresAt > now) {
+    return { status: "busy" as const };
+  }
+  const token = leaseToken();
+  await ctx.db.patch(tracker._id, {
+    refreshLease: {
+      token,
+      source,
+      claimedAt: now,
+      expiresAt: now + REFRESH_LEASE_MS,
+      projectContractUpdatedAt,
+    },
+  });
+  return { status: "claimed" as const, trackerId: tracker._id, token };
 }
 
 async function findTracker(ctx: MutationCtx, projectId: Id<"projects">, contractId: string) {
@@ -136,7 +176,11 @@ export const claimRefreshAction = internalMutation({
     ) {
       return { status: "unavailable" as const };
     }
-    return await claimRefresh(ctx, args.projectId, Date.now(), {
+    const now = Date.now();
+    if (tracker.refreshLease && tracker.refreshLease.expiresAt > now) {
+      return { status: "cooldown" as const, retryAfterMs: tracker.refreshLease.expiresAt - now };
+    }
+    const claim = await claimRefresh(ctx, args.projectId, now, {
       mode: "refresh",
       projectContractId: link._id,
       contractId: tracker.contractId,
@@ -144,6 +188,56 @@ export const claimRefreshAction = internalMutation({
       trackerId: tracker._id,
       trackerUpdatedAt: tracker.updatedAt,
     });
+    if (claim.status !== "claimed") return claim;
+    if (claim.mode !== "refresh") return { status: "unavailable" as const };
+    const lease = await claimTrackerRefresh(ctx, tracker, link.updatedAt, "manual", now);
+    if (lease.status === "busy") {
+      return { status: "cooldown" as const, retryAfterMs: REFRESH_LEASE_MS };
+    }
+    if (lease.status !== "claimed") return { status: "unavailable" as const };
+    return {
+      status: "claimed" as const,
+      mode: "refresh" as const,
+      claimedAt: claim.claimedAt,
+      projectContractId: claim.projectContractId,
+      contractId: claim.contractId,
+      projectContractUpdatedAt: claim.projectContractUpdatedAt,
+      trackerId: claim.trackerId,
+      trackerUpdatedAt: claim.trackerUpdatedAt,
+      leaseToken: lease.token,
+    };
+  },
+});
+
+/** Claim one due eligible tracker for the internal scheduled reader. */
+export const claimScheduledRefresh = internalMutation({
+  args: { trackerId: v.id("contractOpsTrackers") },
+  returns: scheduledClaimResultValidator,
+  handler: async (ctx, args) => {
+    const tracker = await ctx.db.get("contractOpsTrackers", args.trackerId);
+    if (!tracker || tracker.network !== "testnet") return { status: "unavailable" as const };
+    const now = Date.now();
+    if (tracker.nextCheckAt === undefined || tracker.nextCheckAt > now) {
+      return { status: "not_due" as const };
+    }
+    if (tracker.refreshLease && tracker.refreshLease.expiresAt > now) {
+      return { status: "busy" as const };
+    }
+    const project = await ctx.db.get("projects", tracker.projectId);
+    const link = await ctx.db.get("projectContracts", tracker.projectContractId);
+    if (
+      !project ||
+      project.retiredAt !== undefined ||
+      !link ||
+      link.projectId !== tracker.projectId ||
+      link.status !== "active" ||
+      link.contractId !== tracker.contractId
+    ) {
+      return { status: "unavailable" as const };
+    }
+    const lease = await claimTrackerRefresh(ctx, tracker, link.updatedAt, "scheduled", now);
+    if (lease.status !== "claimed") return lease;
+    return { status: "claimed" as const, trackerId: lease.trackerId, leaseToken: lease.token };
   },
 });
 
@@ -258,34 +352,68 @@ export const completeStart = internalMutation({
 
 export const completeRefresh = internalMutation({
   args: {
-    projectId: v.id("projects"),
-    projectContractId: v.id("projectContracts"),
-    contractId: v.string(),
-    projectContractUpdatedAt: v.number(),
     trackerId: v.id("contractOpsTrackers"),
-    trackerUpdatedAt: v.number(),
-    claimedAt: v.number(),
+    leaseToken: v.string(),
     outcome: contractOpsAttemptOutcomeValidator,
     instance: observationOptionalValidator,
     code: observationOptionalValidator,
   },
   returns: completionResultValidator,
   handler: async (ctx, args) => {
-    const target = await validateCompletionTarget(ctx, args);
-    if (!target?.tracker) return { status: "stale" as const };
-    const tracker = target.tracker;
+    const tracker = await ctx.db.get("contractOpsTrackers", args.trackerId);
+    const now = Date.now();
+    const lease = tracker?.refreshLease;
+    if (
+      !tracker ||
+      !lease ||
+      lease.token !== args.leaseToken ||
+      lease.expiresAt <= now ||
+      tracker.network !== "testnet"
+    ) {
+      return { status: "stale" as const };
+    }
+    if (lease.source === "manual") {
+      try {
+        await requireProjectRole(ctx, tracker.projectId, "editor");
+      } catch {
+        return { status: "stale" as const };
+      }
+    }
+    const project = await ctx.db.get("projects", tracker.projectId);
+    const link = await ctx.db.get("projectContracts", tracker.projectContractId);
+    if (
+      !project ||
+      (lease.source === "scheduled" && project.retiredAt !== undefined) ||
+      !link ||
+      link.projectId !== tracker.projectId ||
+      link.status !== "active" ||
+      link.contractId !== tracker.contractId ||
+      link.updatedAt !== lease.projectContractUpdatedAt
+    ) {
+      return { status: "stale" as const };
+    }
     const instance =
       args.instance && isFreshObservation(args.instance, tracker.lastGoodInstance)
         ? args.instance
         : undefined;
-    const code =
+    let code =
       args.code && isFreshObservation(args.code, tracker.lastGoodCode) ? args.code : undefined;
+    const effectiveInstance = instance ?? tracker.lastGoodInstance;
+    if (
+      code &&
+      effectiveInstance &&
+      effectiveInstance.observedLedger >= code.observedLedger &&
+      effectiveInstance.wasmHash !== code.wasmHash
+    ) {
+      code = undefined;
+    }
     const outcome = outcomeAfterMerge(args.outcome, instance !== undefined, code !== undefined);
     await ctx.db.patch(tracker._id, {
-      latestAttempt: { outcome, attemptedAt: args.claimedAt },
+      latestAttempt: { outcome, attemptedAt: lease.claimedAt },
+      refreshLease: undefined,
       ...(instance ? { lastGoodInstance: instance } : {}),
       ...(code ? { lastGoodCode: code } : {}),
-      updatedAt: Date.now(),
+      updatedAt: now,
     });
     return { status: "completed" as const, trackerId: tracker._id };
   },

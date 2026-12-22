@@ -3,6 +3,8 @@ import { describe, expect, test } from "vitest";
 import {
   CONTRACT_OPS_FRESHNESS_MS,
   getContractOpsObservationStatus,
+  updateContractOpsWarningEvaluation,
+  type ContractOpsWarningEvaluation,
   type ContractOpsObservation,
 } from "../../contract_ops/observations";
 
@@ -98,5 +100,58 @@ describe("ContractOps TTL classification", () => {
         5,
       ),
     ).toBe("stale");
+  });
+
+  test("re-evaluates a fresh reading under the policy revision current at completion", () => {
+    const first = updateContractOpsWarningEvaluation(
+      undefined,
+      { thresholdLedgers: 10, revision: 1 },
+      { instance: observation(10), code: undefined, outcome: "success" },
+      OBSERVED_AT,
+    );
+    const revised = updateContractOpsWarningEvaluation(
+      first,
+      { thresholdLedgers: 20, revision: 2 },
+      { instance: observation(10), code: undefined, outcome: "success" },
+      OBSERVED_AT + 1,
+    );
+
+    expect(revised).toEqual({
+      policyRevision: 2,
+      instance: {
+        policyRevision: 2,
+        state: "active",
+        firstLowAt: OBSERVED_AT + 1,
+        lastLowAt: OBSERVED_AT + 1,
+      },
+    });
+  });
+
+  test("unavailable readings preserve prior warning revision and disabled policies preserve history", () => {
+    const previous: ContractOpsWarningEvaluation = {
+      policyRevision: 1,
+      instance: {
+        policyRevision: 1,
+        state: "active",
+        firstLowAt: OBSERVED_AT,
+        lastLowAt: OBSERVED_AT,
+      },
+    };
+    const unavailable = updateContractOpsWarningEvaluation(
+      previous,
+      { thresholdLedgers: 10, revision: 2 },
+      { instance: observation(1), code: undefined, outcome: "unavailable" },
+      OBSERVED_AT + 1,
+    );
+
+    expect(unavailable).toEqual({ ...previous, policyRevision: 2 });
+    expect(
+      updateContractOpsWarningEvaluation(
+        previous,
+        { thresholdLedgers: null, revision: 2 },
+        { instance: undefined, code: undefined, outcome: "unavailable" },
+        OBSERVED_AT + 1,
+      ),
+    ).toBe(previous);
   });
 });

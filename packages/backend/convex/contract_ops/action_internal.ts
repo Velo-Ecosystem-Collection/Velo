@@ -7,6 +7,7 @@ import type { MutationCtx } from "../_generated/server";
 import { internalMutation, internalQuery } from "../_generated/server";
 import { requireProjectRole } from "../playground_projects/helpers";
 import { consumeBucket } from "../rate_limits/mutations";
+import { updateContractOpsWarningEvaluation } from "./observations";
 import { contractOpsAttemptOutcomeValidator, contractOpsObservationValidator } from "./schema";
 
 const REFRESH_COOLDOWN_MS = 30_000;
@@ -359,6 +360,14 @@ export const completeStart = internalMutation({
     const target = await validateCompletionTarget(ctx, args);
     if (!target) return { status: "stale" as const };
     const now = Date.now();
+    const project = await ctx.db.get("projects", args.projectId);
+    if (!project) return { status: "stale" as const };
+    const warningEvaluation = updateContractOpsWarningEvaluation(
+      undefined,
+      project.contractOpsWarningPolicy ?? { thresholdLedgers: null, revision: 0 },
+      { instance: args.instance, code: args.code, outcome: args.outcome },
+      now,
+    );
     const trackerId = await ctx.db.insert("contractOpsTrackers", {
       projectId: args.projectId,
       projectContractId: args.projectContractId,
@@ -367,6 +376,7 @@ export const completeStart = internalMutation({
       latestAttempt: { outcome: args.outcome, attemptedAt: args.claimedAt },
       ...(args.instance ? { lastGoodInstance: args.instance } : {}),
       ...(args.code ? { lastGoodCode: args.code } : {}),
+      ...(warningEvaluation ? { warningEvaluation } : {}),
       createdAt: args.claimedAt,
       updatedAt: now,
       nextCheckAt: now + INITIAL_CHECK_DELAY_MS,
@@ -445,12 +455,23 @@ export const completeRefresh = internalMutation({
               ? SECOND_FAILURE_DELAY_MS
               : MAX_FAILURE_DELAY_MS)
         : now + INITIAL_CHECK_DELAY_MS;
+    const warningEvaluation = updateContractOpsWarningEvaluation(
+      tracker.warningEvaluation,
+      project.contractOpsWarningPolicy ?? { thresholdLedgers: null, revision: 0 },
+      {
+        instance: instance ?? tracker.lastGoodInstance,
+        code: code ?? tracker.lastGoodCode,
+        outcome,
+      },
+      now,
+    );
     await ctx.db.patch(tracker._id, {
       latestAttempt: { outcome, attemptedAt: lease.claimedAt },
       refreshLease: undefined,
       ...(scheduled ? { consecutiveUnavailable, nextCheckAt } : {}),
       ...(instance ? { lastGoodInstance: instance } : {}),
       ...(code ? { lastGoodCode: code } : {}),
+      ...(warningEvaluation ? { warningEvaluation } : {}),
       updatedAt: now,
     });
     return { status: "completed" as const, trackerId: tracker._id };

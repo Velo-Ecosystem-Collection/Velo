@@ -21,6 +21,21 @@ export const contractOpsWarningSettingsValidator = v.object({
   revision: v.number(),
 });
 
+export const contractOpsWarningSlotValidator = v.object({
+  policyRevision: v.number(),
+  state: v.union(v.literal("active"), v.literal("suspended"), v.literal("resolved")),
+  firstLowAt: v.number(),
+  lastLowAt: v.number(),
+  suspendedAt: v.optional(v.number()),
+  resolvedAt: v.optional(v.number()),
+});
+
+export const contractOpsWarningEvaluationValidator = v.object({
+  policyRevision: v.number(),
+  instance: v.optional(contractOpsWarningSlotValidator),
+  code: v.optional(contractOpsWarningSlotValidator),
+});
+
 const contractOpsTracker = defineTable({
   projectId: v.id("projects"),
   projectContractId: v.id("projectContracts"),
@@ -44,6 +59,7 @@ const contractOpsTracker = defineTable({
   ),
   lastGoodInstance: v.optional(contractOpsObservationValidator),
   lastGoodCode: v.optional(contractOpsObservationValidator),
+  warningEvaluation: v.optional(contractOpsWarningEvaluationValidator),
   createdAt: v.number(),
   updatedAt: v.number(),
   nextCheckAt: v.optional(v.number()),

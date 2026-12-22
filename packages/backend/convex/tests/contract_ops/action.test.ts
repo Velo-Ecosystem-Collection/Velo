@@ -307,6 +307,9 @@ test("denied tracking makes no RPC call and refresh failure retains verified rea
       projectContractId: target.projectContractId,
       contractId: CONTRACT_ID,
       network: "testnet",
+      linkEligible: true,
+      warningEvaluationPending: false,
+      warnings: {},
       latestAttempt: { outcome: "unavailable", attemptedAt: expect.any(Number) },
       lastGoodInstance: {
         liveUntilLedgerSeq: 240,

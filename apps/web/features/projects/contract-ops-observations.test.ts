@@ -85,3 +85,14 @@ test("expires a warning at its exclusive current visibility deadline", () => {
   assert.equal(isContractOpsWarningCurrent(warning, warning.currentUntil), false);
   assert.equal(isContractOpsWarningCurrent(undefined, observedAt), false);
 });
+
+test("ages instance and code warnings out at their own deadlines", () => {
+  const instanceWarning = { state: "active" as const, currentUntil: observedAt + 300_000 };
+  const codeWarning = { state: "active" as const, currentUntil: observedAt + 420_000 };
+
+  assert.equal(isContractOpsWarningCurrent(instanceWarning, observedAt + 299_999), true);
+  assert.equal(isContractOpsWarningCurrent(codeWarning, observedAt + 299_999), true);
+  assert.equal(isContractOpsWarningCurrent(instanceWarning, observedAt + 300_000), false);
+  assert.equal(isContractOpsWarningCurrent(codeWarning, observedAt + 300_000), true);
+  assert.equal(isContractOpsWarningCurrent(codeWarning, observedAt + 420_000), false);
+});

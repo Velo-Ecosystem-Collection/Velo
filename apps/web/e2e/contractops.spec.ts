@@ -118,7 +118,12 @@ test.describe("ContractOps project route", () => {
       .getByRole("list", { name: "Tracked Testnet contracts" })
       .getByRole("listitem")
       .first();
-    await expect(firstTracker.getByText("Low TTL warning")).toHaveCount(2);
+    await expect(
+      firstTracker.getByRole("region", { name: "Contract instance" }).getByText("Low TTL warning"),
+    ).toHaveCount(1);
+    await expect(
+      firstTracker.getByRole("region", { name: "WASM code" }).getByText("Low TTL warning"),
+    ).toHaveCount(1);
   });
 
   test("saves and clears an integer TTL threshold with validation and pending feedback", async ({
@@ -164,8 +169,12 @@ test.describe("ContractOps project route", () => {
     await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
     await expect(page.getByText("Current setting: 1,000,000 ledgers.")).toBeVisible();
 
+    await page.goto("/dashboard");
+    await page.goto(ownerProjectUrl);
+    await expect(page.getByLabel("Warn when remaining TTL is at or below")).toHaveValue("1000000");
+
     await page.getByRole("button", { name: "Clear threshold" }).click();
-    await expect.poll(async () => fixtureCallCount(page, mutationName)).toBe(3);
+    await expect.poll(async () => fixtureCallCount(page, mutationName)).toBe(1);
     await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
     await expect(page.getByText("Current setting: disabled.")).toBeVisible();
   });
@@ -261,9 +270,18 @@ test.describe("ContractOps project route", () => {
     await expect(tracker).toHaveCount(1);
     const instance = tracker.getByRole("region", { name: "Contract instance" });
     const code = tracker.getByRole("region", { name: "WASM code" });
-    await expect(tracker.getByText("Low TTL warning")).toHaveCount(1);
+    await expect(tracker.getByText("Low TTL warning")).toHaveCount(0);
     await expect(instance.getByText("Live at last read")).toBeVisible();
     await expect(code.getByText("Live at last read")).toBeVisible();
+
+    const threshold = page.getByLabel("Warn when remaining TTL is at or below");
+    await threshold.fill("500");
+    await page.getByRole("button", { name: "Save threshold" }).click();
+    const settingsMutation = "contract_ops/mutation:updateWarningSettings";
+    await expect.poll(async () => fixtureCallCount(page, settingsMutation)).toBe(1);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), settingsMutation);
+    await expect(tracker.getByText("Threshold evaluation pending")).toBeVisible();
+    await expect(tracker.getByText("Low TTL warning")).toHaveCount(0);
 
     const refreshButton = tracker.getByRole("button", { name: "Refresh" });
     await refreshButton.focus();
@@ -278,11 +296,9 @@ test.describe("ContractOps project route", () => {
     await expect(refreshButton).toBeDisabled();
     await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), refreshName);
     await expect(instance.getByText("Live at last read")).toBeVisible();
-    await expect(tracker.getByText("Low TTL warning")).toHaveCount(1);
-    await expect(code.getByText("Unknown")).toBeVisible();
-    await expect(code.getByText("Last known reading.")).toBeVisible();
-    await expect(code.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true })).toBeVisible();
-
+    await expect(tracker.getByText("Threshold evaluation pending")).toHaveCount(0);
+    await expect(instance.getByText("Low TTL warning")).toHaveCount(1);
+    await expect(code.getByText("Low TTL warning")).toHaveCount(0);
     await refreshButton.focus();
     await page.keyboard.press("Enter");
     await expect
@@ -292,15 +308,27 @@ test.describe("ContractOps project route", () => {
       )
       .toBe(2);
     await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), refreshName);
+    await expect(instance.getByText("Low TTL warning")).toHaveCount(1);
+    await expect(code.getByText("Low TTL warning")).toHaveCount(0);
+    const instanceTimestamp = await instance.locator("time").textContent();
+    const codeTimestamp = await code.locator("time").textContent();
+
+    await refreshButton.focus();
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(
+        async () =>
+          (await fixtureCalls(page)).filter((call) => call.functionName === refreshName).length,
+      )
+      .toBe(3);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), refreshName);
     await expect(tracker.getByText("Latest TTL read unavailable")).toBeVisible();
     await expect(instance.getByText("Unknown")).toBeVisible();
     await expect(code.getByText("Unknown")).toBeVisible();
     await expect(instance.getByText("Last known reading.")).toBeVisible();
     await expect(code.getByText("Last known reading.")).toBeVisible();
-    await expect(
-      instance.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true }),
-    ).toBeVisible();
-    await expect(code.getByText("Sep 16, 2026, 12:00:00 PM UTC", { exact: true })).toBeVisible();
+    expect(await instance.locator("time").textContent()).toBe(instanceTimestamp);
+    expect(await code.locator("time").textContent()).toBe(codeTimestamp);
 
     const untrackTrigger = tracker.getByRole("button", { name: /Untrack contract/ });
     await untrackTrigger.focus();
@@ -332,7 +360,9 @@ test.describe("ContractOps project route", () => {
       .toBe(true);
     await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
     await expect(tracker).toHaveCount(0);
-    await expect(page.getByRole("status")).toContainText("official Registry link remains active");
+    await expect(
+      page.getByText(/Contract untracked\..*official Registry link remains active/),
+    ).toBeVisible();
     await expect(selector.locator("option")).toHaveCount(1);
   });
 
@@ -376,6 +406,11 @@ test.describe("ContractOps project route", () => {
     page,
   }) => {
     await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    await page.getByLabel("Warn when remaining TTL is at or below").fill("20000");
+    await page.getByRole("button", { name: "Save threshold" }).click();
+    const settingsMutation = "contract_ops/mutation:updateWarningSettings";
+    await expect.poll(async () => fixtureCallCount(page, settingsMutation)).toBe(1);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), settingsMutation);
     const trackers = page
       .getByRole("list", { name: "Tracked Testnet contracts" })
       .getByRole("listitem");

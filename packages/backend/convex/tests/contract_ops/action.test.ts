@@ -850,3 +850,307 @@ test("a late refresh is discarded after editor access is revoked", async () => {
   ).toEqual(beforeRefresh);
   expect(beforeRefresh.page[0]?.trackerId).toBe(trackerId);
 });
+
+test("manual completion applies the warning policy saved while its read is in flight", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  vi.useFakeTimers();
+  vi.setSystemTime(OBSERVATION.observedAt);
+  const owner = asWallet(t, OWNER);
+  await owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+    projectId: target.projectId,
+    thresholdLedgers: 40,
+  });
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  const started = await owner.action(api.contract_ops.action.startTracking, target);
+  if (started.status !== "tracked") throw new Error("Tracking did not complete");
+
+  await vi.advanceTimersByTimeAsync(30_001);
+  let releaseReading: ((result: TestnetContractOpsTtlResult) => void) | undefined;
+  vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(
+    new Promise((resolve) => {
+      releaseReading = resolve;
+    }),
+  );
+  const pending = owner.action(api.contract_ops.action.refresh, {
+    projectId: target.projectId,
+    trackerId: started.trackerId,
+  });
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(2));
+  await owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+    projectId: target.projectId,
+    thresholdLedgers: 20,
+  });
+  const pendingPolicy = await owner.query(api.contract_ops.query.listByProject, {
+    projectId: target.projectId,
+    paginationOpts: { numItems: 10, cursor: null },
+  });
+  expect(pendingPolicy.page[0]?.warningEvaluationPending).toBe(true);
+  expect(pendingPolicy.page[0]?.warnings).toEqual({});
+  const instance = { ...OBSERVATION, liveUntilLedgerSeq: 210, observedAt: Date.now() };
+  const code = { ...OBSERVATION, liveUntilLedgerSeq: 230, observedAt: Date.now() };
+  releaseReading?.({ ok: true, outcome: "success", instance, code });
+
+  expect(await pending).toEqual({ status: "refreshed", trackerId: started.trackerId });
+  const page = await owner.query(api.contract_ops.query.listByProject, {
+    projectId: target.projectId,
+    paginationOpts: { numItems: 10, cursor: null },
+  });
+  expect(page.page[0]?.warningEvaluationPending).toBe(false);
+  expect(page.page[0]?.warnings.instance).toMatchObject({ state: "active" });
+  expect(page.page[0]?.warnings.code).toBeUndefined();
+  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", started.trackerId));
+  expect(tracker?.warningEvaluation?.policyRevision).toBe(2);
+  expect(tracker?.warningEvaluation?.instance?.firstLowAt).toBe(Date.now());
+  expect(tracker?.warningEvaluation?.code).toMatchObject({
+    policyRevision: 1,
+    state: "active",
+  });
+});
+
+test("scheduled completion applies the warning policy saved while its read is in flight", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  vi.useFakeTimers();
+  vi.setSystemTime(OBSERVATION.observedAt);
+  const owner = asWallet(t, OWNER);
+  await owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+    projectId: target.projectId,
+    thresholdLedgers: 40,
+  });
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  const started = await owner.action(api.contract_ops.action.startTracking, target);
+  if (started.status !== "tracked") throw new Error("Tracking did not complete");
+  await t.run((ctx) => ctx.db.patch(started.trackerId, { nextCheckAt: Date.now() - 1 }));
+
+  let releaseReading: ((result: TestnetContractOpsTtlResult) => void) | undefined;
+  vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(
+    new Promise((resolve) => {
+      releaseReading = resolve;
+    }),
+  );
+  const pending = t.action(internal.contract_ops.action.runScheduledChecks, {});
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(2));
+  await owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+    projectId: target.projectId,
+    thresholdLedgers: 20,
+  });
+  const pendingPolicy = await owner.query(api.contract_ops.query.listByProject, {
+    projectId: target.projectId,
+    paginationOpts: { numItems: 10, cursor: null },
+  });
+  expect(pendingPolicy.page[0]?.warningEvaluationPending).toBe(true);
+  expect(pendingPolicy.page[0]?.warnings).toEqual({});
+  const instance = { ...OBSERVATION, liveUntilLedgerSeq: 210, observedAt: Date.now() };
+  const code = { ...OBSERVATION, liveUntilLedgerSeq: 230, observedAt: Date.now() };
+  releaseReading?.({ ok: true, outcome: "success", instance, code });
+
+  await expect(pending).resolves.toMatchObject({ selected: 1, completed: 1, skipped: 0 });
+  const page = await owner.query(api.contract_ops.query.listByProject, {
+    projectId: target.projectId,
+    paginationOpts: { numItems: 10, cursor: null },
+  });
+  expect(page.page[0]?.warningEvaluationPending).toBe(false);
+  expect(page.page[0]?.warnings.instance).toMatchObject({ state: "active" });
+  expect(page.page[0]?.warnings.code).toBeUndefined();
+});
+
+test("partial reads and WASM hash changes preserve the historical code warning", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  vi.useFakeTimers();
+  vi.setSystemTime(OBSERVATION.observedAt);
+  const owner = asWallet(t, OWNER);
+  await owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+    projectId: target.projectId,
+    thresholdLedgers: 40,
+  });
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  const started = await owner.action(api.contract_ops.action.startTracking, target);
+  if (started.status !== "tracked") throw new Error("Tracking did not complete");
+
+  await vi.advanceTimersByTimeAsync(30_001);
+  const changedInstance = {
+    ...OBSERVATION,
+    observedLedger: 220,
+    liveUntilLedgerSeq: 240,
+    observedAt: Date.now(),
+    wasmHash: "b".repeat(64),
+  };
+  const staleCode = { ...OBSERVATION, observedLedger: 220, liveUntilLedgerSeq: 240 };
+  setReading({ ok: true, outcome: "success", instance: changedInstance, code: staleCode });
+  await owner.action(api.contract_ops.action.refresh, {
+    projectId: target.projectId,
+    trackerId: started.trackerId,
+  });
+
+  let tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", started.trackerId));
+  expect(tracker?.latestAttempt?.outcome).toBe("instance_only");
+  expect(tracker?.lastGoodInstance).toEqual({
+    liveUntilLedgerSeq: changedInstance.liveUntilLedgerSeq,
+    observedLedger: changedInstance.observedLedger,
+    observedAt: changedInstance.observedAt,
+    wasmHash: changedInstance.wasmHash,
+  });
+  expect(tracker?.lastGoodCode).toEqual(STORED_OBSERVATION);
+  expect(tracker?.warningEvaluation?.instance?.state).toBe("active");
+  expect(tracker?.warningEvaluation?.code).toMatchObject({
+    state: "suspended",
+    firstLowAt: OBSERVATION.observedAt,
+  });
+
+  await vi.advanceTimersByTimeAsync(30_001);
+  const matchingCode = { ...changedInstance, observedAt: Date.now() };
+  setReading({ ok: true, outcome: "success", instance: matchingCode, code: matchingCode });
+  await owner.action(api.contract_ops.action.refresh, {
+    projectId: target.projectId,
+    trackerId: started.trackerId,
+  });
+  tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", started.trackerId));
+  expect(tracker?.warningEvaluation?.code).toMatchObject({
+    state: "active",
+    firstLowAt: OBSERVATION.observedAt,
+    lastLowAt: matchingCode.observedAt,
+  });
+});
+
+test("an expired manual read cannot overwrite a scheduled recovery", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  vi.useFakeTimers();
+  vi.setSystemTime(OBSERVATION.observedAt);
+  const owner = asWallet(t, OWNER);
+  await owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+    projectId: target.projectId,
+    thresholdLedgers: 40,
+  });
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  const started = await owner.action(api.contract_ops.action.startTracking, target);
+  if (started.status !== "tracked") throw new Error("Tracking did not complete");
+  await vi.advanceTimersByTimeAsync(30_001);
+  await t.run((ctx) => ctx.db.patch(started.trackerId, { nextCheckAt: Date.now() - 1 }));
+
+  let releaseManual: ((result: TestnetContractOpsTtlResult) => void) | undefined;
+  vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(
+    new Promise((resolve) => {
+      releaseManual = resolve;
+    }),
+  );
+  const manual = owner.action(api.contract_ops.action.refresh, {
+    projectId: target.projectId,
+    trackerId: started.trackerId,
+  });
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(2));
+  await vi.advanceTimersByTimeAsync(20_001);
+  const healthy = { ...OBSERVATION, liveUntilLedgerSeq: 300, observedAt: Date.now() };
+  setReading({ ok: true, outcome: "success", instance: healthy, code: healthy });
+  await expect(
+    t.action(internal.contract_ops.action.runScheduledChecks, {}),
+  ).resolves.toMatchObject({
+    completed: 1,
+  });
+  releaseManual?.({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+
+  expect(await manual).toEqual({ status: "stale" });
+  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", started.trackerId));
+  expect(tracker?.lastGoodInstance?.liveUntilLedgerSeq).toBe(300);
+  expect(tracker?.lastGoodCode?.liveUntilLedgerSeq).toBe(300);
+  expect(tracker?.warningEvaluation?.instance?.state).toBe("resolved");
+  expect(tracker?.warningEvaluation?.code?.state).toBe("resolved");
+});
+
+test("link loss during a scheduled read hides warnings and preserves observations", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  vi.useFakeTimers();
+  vi.setSystemTime(OBSERVATION.observedAt);
+  const owner = asWallet(t, OWNER);
+  await owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+    projectId: target.projectId,
+    thresholdLedgers: 40,
+  });
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  const started = await owner.action(api.contract_ops.action.startTracking, target);
+  if (started.status !== "tracked") throw new Error("Tracking did not complete");
+  await t.run((ctx) => ctx.db.patch(started.trackerId, { nextCheckAt: Date.now() - 1 }));
+
+  let releaseReading: ((result: TestnetContractOpsTtlResult) => void) | undefined;
+  vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(
+    new Promise((resolve) => {
+      releaseReading = resolve;
+    }),
+  );
+  const pending = t.action(internal.contract_ops.action.runScheduledChecks, {});
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(2));
+  await t.run((ctx) => ctx.db.delete("projectContracts", target.projectContractId));
+  releaseReading?.({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+
+  await expect(pending).resolves.toMatchObject({ selected: 1, skipped: 1, completed: 0 });
+  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", started.trackerId));
+  expect(tracker?.lastGoodInstance).toEqual(STORED_OBSERVATION);
+  expect(tracker?.lastGoodCode).toEqual(STORED_OBSERVATION);
+  expect(tracker?.warningEvaluation?.instance?.state).toBe("active");
+  const page = await owner.query(api.contract_ops.query.listByProject, {
+    projectId: target.projectId,
+    paginationOpts: { numItems: 10, cursor: null },
+  });
+  expect(page.page[0]?.linkEligible).toBe(false);
+  expect(page.page[0]?.warnings).toEqual({});
+});
+
+test("scheduled unavailable retries suspend warnings and recovery resumes their identity", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTarget(t);
+  vi.useFakeTimers();
+  vi.setSystemTime(OBSERVATION.observedAt);
+  const owner = asWallet(t, OWNER);
+  await owner.mutation(api.contract_ops.mutation.updateWarningSettings, {
+    projectId: target.projectId,
+    thresholdLedgers: 40,
+  });
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  const started = await owner.action(api.contract_ops.action.startTracking, target);
+  if (started.status !== "tracked") throw new Error("Tracking did not complete");
+  await t.run((ctx) => ctx.db.patch(started.trackerId, { nextCheckAt: Date.now() - 1 }));
+
+  setReading({ ok: false, reason: "timeout" });
+  await t.action(internal.contract_ops.action.runScheduledChecks, {});
+  let tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", started.trackerId));
+  expect(tracker?.warningEvaluation?.instance?.state).toBe("suspended");
+  expect(tracker?.warningEvaluation?.code?.state).toBe("suspended");
+  expect(tracker?.lastGoodInstance).toEqual(STORED_OBSERVATION);
+  expect(tracker?.lastGoodCode).toEqual(STORED_OBSERVATION);
+  expect(tracker?.consecutiveUnavailable).toBe(1);
+  await vi.advanceTimersByTimeAsync(119_999);
+  setReading({ ok: true, outcome: "success", instance: OBSERVATION, code: OBSERVATION });
+  await expect(
+    t.action(internal.contract_ops.action.runScheduledChecks, {}),
+  ).resolves.toMatchObject({
+    selected: 0,
+  });
+  expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(2);
+
+  await vi.advanceTimersByTimeAsync(1);
+  setReading({ ok: false, reason: "timeout" });
+  await t.action(internal.contract_ops.action.runScheduledChecks, {});
+  tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", started.trackerId));
+  expect(tracker?.consecutiveUnavailable).toBe(2);
+  expect(tracker?.nextCheckAt).toBe(Date.now() + 240_000);
+  expect(tracker?.lastGoodCode).toEqual(STORED_OBSERVATION);
+
+  await vi.advanceTimersByTimeAsync(240_000);
+  const recovered = { ...OBSERVATION, observedAt: Date.now() };
+  setReading({ ok: true, outcome: "success", instance: recovered, code: recovered });
+  await expect(
+    t.action(internal.contract_ops.action.runScheduledChecks, {}),
+  ).resolves.toMatchObject({
+    completed: 1,
+  });
+  tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", started.trackerId));
+  expect(tracker?.consecutiveUnavailable).toBe(0);
+  expect(tracker?.nextCheckAt).toBe(Date.now() + 120_000);
+  for (const entry of [tracker?.warningEvaluation?.instance, tracker?.warningEvaluation?.code]) {
+    expect(entry).toMatchObject({ state: "active", firstLowAt: OBSERVATION.observedAt });
+    expect(entry?.lastLowAt).toBe(recovered.observedAt);
+  }
+});

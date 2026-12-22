@@ -503,6 +503,63 @@ test("scheduled worker processes no more than twelve due trackers", async () => 
   expect(stillDue).toHaveLength(1);
 });
 
+test("scheduled worker logs one sanitized summary when no trackers are due", async () => {
+  const t = convexTest(schema, modules);
+  const log = vi.spyOn(console, "info").mockImplementation(() => {});
+
+  await expect(t.action(internal.contract_ops.action.runScheduledChecks, {})).resolves.toEqual({
+    selected: 0,
+    completed: 0,
+    partialOrUnavailable: 0,
+    skipped: 0,
+    failed: 0,
+  });
+
+  expect(log).toHaveBeenCalledTimes(1);
+  expect(log).toHaveBeenCalledWith("contract_ops_scheduled_check", {
+    startedAtUtc: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/),
+    durationMs: expect.any(Number),
+    status: "completed",
+    selected: 0,
+    completed: 0,
+    partialOrUnavailable: 0,
+    skipped: 0,
+    failed: 0,
+  });
+  log.mockRestore();
+});
+
+test("scheduled worker logs sanitized aggregate counts for an unavailable read", async () => {
+  const t = convexTest(schema, modules);
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-22T00:00:00.000Z"));
+  const target = await createTarget(t);
+  const trackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    target,
+  );
+  await t.run((ctx) => ctx.db.patch(trackerId, { nextCheckAt: Date.now() - 1 }));
+  const log = vi.spyOn(console, "info").mockImplementation(() => {});
+  vi.mocked(readTestnetContractOpsTtl).mockRejectedValue(new Error("private RPC endpoint detail"));
+
+  await t.action(internal.contract_ops.action.runScheduledChecks, {});
+
+  expect(log).toHaveBeenCalledTimes(1);
+  const [, summary] = vi.mocked(log).mock.calls[0]!;
+  expect(summary).toEqual({
+    startedAtUtc: "2026-12-22T00:00:00.000Z",
+    durationMs: expect.any(Number),
+    status: "completed",
+    selected: 1,
+    completed: 1,
+    partialOrUnavailable: 1,
+    skipped: 0,
+    failed: 0,
+  });
+  expect(JSON.stringify(summary)).not.toContain("private RPC endpoint detail");
+  log.mockRestore();
+});
+
 test("scheduled worker keeps at most three reads in flight and skips ineligible targets", async () => {
   const t = convexTest(schema, modules);
   vi.useFakeTimers();

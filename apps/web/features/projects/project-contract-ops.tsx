@@ -33,6 +33,7 @@ import {
   type ContractOpsEntry,
   type ContractOpsObservation,
 } from "./contract-ops-observations";
+import { ContractOpsWarningSettings } from "./contract-ops-warning-settings";
 
 type ProjectContractOpsProps = {
   projectId: string;
@@ -443,6 +444,12 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
           Tracked contracts for <span className="font-medium text-foreground">{project.name}</span>.
         </p>
       </header>
+
+      <ContractOpsWarningSettings
+        key={`${projectId}:${wallet.address}`}
+        projectId={typedProjectId}
+        canManage={canManage}
+      />
 
       {canManage ? (
         <Card>

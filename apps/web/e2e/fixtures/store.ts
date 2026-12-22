@@ -34,6 +34,7 @@ export type GasFixtureScenario =
   | "contractops-empty"
   | "contractops-read-error"
   | "contractops-lifecycle"
+  | "contractops-policy-denial"
   | "balance-failure"
   | "balance-account-not-found"
   | "balance-cooldown";
@@ -419,6 +420,13 @@ export class GasFixtureStore {
   private existingProjectManualRelayerReady = false;
   private contractOpsLifecycleTrackers: ContractOpsFixtureTracker[] = [];
   private contractOpsRefreshCount = 0;
+  private contractOpsWarningSettings: Record<
+    GasFixtureProjectId,
+    { thresholdLedgers: number | null; revision: number }
+  > = {
+    "project-gas-owner": { thresholdLedgers: null, revision: 0 },
+    "project-gas-member": { thresholdLedgers: 800, revision: 1 },
+  };
   private connectionCount = 1;
   private isConnected = this.config.session !== "disconnected";
 
@@ -466,6 +474,10 @@ export class GasFixtureStore {
     this.existingProjectManualRelayerReady = false;
     this.contractOpsLifecycleTrackers = [];
     this.contractOpsRefreshCount = 0;
+    this.contractOpsWarningSettings = {
+      "project-gas-owner": { thresholdLedgers: null, revision: 0 },
+      "project-gas-member": { thresholdLedgers: 800, revision: 1 },
+    };
     this.queries.clear();
     this.pagination.clear();
     for (const call of this.calls) {
@@ -773,8 +785,10 @@ export class GasFixtureStore {
     const completion = this.pending.get(call.id);
     this.pending.delete(call.id);
     if (
-      call.functionName === "gas/mutations:updatePolicy" &&
-      this.config.scenario === "policy-denial"
+      (call.functionName === "gas/mutations:updatePolicy" &&
+        this.config.scenario === "policy-denial") ||
+      (call.functionName === "contract_ops/mutation:updateWarningSettings" &&
+        this.config.scenario === "contractops-policy-denial")
     ) {
       completion?.reject({ data: { code: "daily_cap_below_effective_usage" } });
     } else {
@@ -862,6 +876,8 @@ export class GasFixtureStore {
               role,
             }
           : null;
+      case "contract_ops/query:getWarningSettings":
+        return projectId && role ? clone(this.contractOpsWarningSettings[projectId]) : null;
       case "project_contracts/query:listByProject":
         return projectId && role && !config.session.startsWith("settings-")
           ? [
@@ -1144,6 +1160,21 @@ export class GasFixtureStore {
       this.notify();
       return null;
     }
+    if (call.functionName === "contract_ops/mutation:updateWarningSettings") {
+      const args = call.args as {
+        projectId: GasFixtureProjectId;
+        thresholdLedgers: number | null;
+      };
+      const current = this.contractOpsWarningSettings[args.projectId];
+      if (current.thresholdLedgers !== args.thresholdLedgers) {
+        this.contractOpsWarningSettings[args.projectId] = {
+          thresholdLedgers: args.thresholdLedgers,
+          revision: current.revision + 1,
+        };
+      }
+      this.notify();
+      return this.contractOpsWarningSettings[args.projectId];
+    }
     if (call.functionName === "playground_projects/mutations:upsertMember") {
       const args = call.args as {
         projectId: GasFixtureProjectId;
@@ -1378,10 +1409,12 @@ export class GasFixtureStore {
       "playground_projects/queries:getMyAccess",
       "playground_projects/queries:listMembers",
       "projects/query:getById",
+      "contract_ops/query:getWarningSettings",
       "contract_ops/query:listByProject",
       "contract_ops/action:startTracking",
       "contract_ops/action:refresh",
       "contract_ops/mutation:stopTracking",
+      "contract_ops/mutation:updateWarningSettings",
       "projects/query:listApiKeys",
       "project_contracts/query:listByProject",
       "contract_events/query:listByProject",

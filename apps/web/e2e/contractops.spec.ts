@@ -29,6 +29,10 @@ async function fixtureCalls(page: Page) {
   return page.evaluate(() => window.__veloGasE2E?.getCalls() ?? []);
 }
 
+async function fixtureCallCount(page: Page, functionName: string) {
+  return (await fixtureCalls(page)).filter((call) => call.functionName === functionName).length;
+}
+
 test.describe("ContractOps project route", () => {
   test("links ContractOps from Observe for the selected project by keyboard", async ({ page }) => {
     await page.addInitScript(
@@ -106,6 +110,85 @@ test.describe("ContractOps project route", () => {
     await expect(page.getByLabel("Active Registry link")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Refresh/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Untrack contract/ })).toHaveCount(0);
+    await expect(
+      page.getByText("Warn when remaining TTL is at or below 800 ledgers."),
+    ).toBeVisible();
+    await expect(page.getByLabel("Warn when remaining TTL is at or below")).toHaveCount(0);
+  });
+
+  test("saves and clears an integer TTL threshold with validation and pending feedback", async ({
+    page,
+  }) => {
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const threshold = page.getByLabel("Warn when remaining TTL is at or below");
+    const saveButton = page.getByRole("button", { name: "Save threshold" });
+
+    await threshold.fill("1.5");
+    await saveButton.click();
+    await expect(page.getByText("Enter a whole number from 0 to 1,000,000 ledgers.")).toBeVisible();
+    expect(
+      (await fixtureCalls(page)).some(
+        (call) => call.functionName === "contract_ops/mutation:updateWarningSettings",
+      ),
+    ).toBe(false);
+
+    await threshold.fill("0");
+    await saveButton.focus();
+    await page.keyboard.press("Enter");
+    const mutationName = "contract_ops/mutation:updateWarningSettings";
+    await expect
+      .poll(async () =>
+        (await fixtureCalls(page)).some((call) => call.functionName === mutationName),
+      )
+      .toBe(true);
+    await expect(page.getByRole("status")).toContainText("Saving threshold");
+    await expect(page.getByRole("button", { name: "Saving…" })).toBeDisabled();
+    await expect.poll(async () => fixtureCallCount(page, mutationName)).toBe(1);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
+    await expect(page.getByText("Current setting: 0 ledgers.")).toBeVisible();
+    await expect(page.getByRole("status")).toContainText("threshold saved");
+
+    await threshold.fill("1000001");
+    await saveButton.click();
+    await expect(page.getByText("Enter a whole number from 0 to 1,000,000 ledgers.")).toBeVisible();
+    await expect.poll(async () => fixtureCallCount(page, mutationName)).toBe(1);
+
+    await threshold.fill("1000000");
+    await saveButton.click();
+    await expect.poll(async () => fixtureCallCount(page, mutationName)).toBe(2);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
+    await expect(page.getByText("Current setting: 1,000,000 ledgers.")).toBeVisible();
+
+    await page.getByRole("button", { name: "Clear threshold" }).click();
+    await expect.poll(async () => fixtureCallCount(page, mutationName)).toBe(3);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
+    await expect(page.getByText("Current setting: disabled.")).toBeVisible();
+  });
+
+  test("keeps a rejected threshold draft available for retry", async ({ page }) => {
+    await gotoContractOps(page, {
+      session: "editor",
+      projectId: "project-gas-owner",
+      scenario: "contractops-policy-denial",
+    });
+    const threshold = page.getByLabel("Warn when remaining TTL is at or below");
+    await threshold.fill("1200");
+    await page.getByRole("button", { name: "Save threshold" }).click();
+    const mutationName = "contract_ops/mutation:updateWarningSettings";
+    await expect.poll(async () => fixtureCallCount(page, mutationName)).toBe(1);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
+    await expect(
+      page.getByText("The threshold could not be saved. Check your project access and try again."),
+    ).toBeVisible();
+    await expect(threshold).toHaveValue("1200");
+
+    await page.evaluate(() =>
+      window.__veloGasE2E?.configure({ session: "editor", scenario: "default" }),
+    );
+    await page.getByRole("button", { name: "Save threshold" }).click();
+    await expect.poll(async () => fixtureCallCount(page, mutationName)).toBe(1);
+    await page.evaluate((name) => window.__veloGasE2E?.resolveNext(name), mutationName);
+    await expect(page.getByText("Current setting: 1,200 ledgers.")).toBeVisible();
   });
 
   test("lets editors track an active Registry link and reports a shared cooldown", async ({
@@ -363,6 +446,9 @@ test.describe("ContractOps project route", () => {
     });
     await page.goto(memberProjectUrl);
     await expect(page.getByText("Member-only Gas Project")).toBeVisible();
+    await expect(
+      page.getByText("Warn when remaining TTL is at or below 800 ledgers."),
+    ).toBeVisible();
     await expect(
       page.getByRole("list", { name: "Tracked Testnet contracts" }).getByRole("listitem"),
     ).toHaveCount(2);

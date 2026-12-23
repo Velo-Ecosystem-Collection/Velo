@@ -41,6 +41,7 @@ import type * as contract_events_types from "../contract_events/types.js";
 import type * as contract_ops_action from "../contract_ops/action.js";
 import type * as contract_ops_action_internal from "../contract_ops/action_internal.js";
 import type * as contract_ops_mutation from "../contract_ops/mutation.js";
+import type * as contract_ops_observations from "../contract_ops/observations.js";
 import type * as contract_ops_query from "../contract_ops/query.js";
 import type * as contractEventPolling from "../contractEventPolling.js";
 import type * as crons from "../crons.js";
@@ -194,6 +195,7 @@ declare const fullApi: ApiFromModules<{
   "contract_ops/action": typeof contract_ops_action;
   "contract_ops/action_internal": typeof contract_ops_action_internal;
   "contract_ops/mutation": typeof contract_ops_mutation;
+  "contract_ops/observations": typeof contract_ops_observations;
   "contract_ops/query": typeof contract_ops_query;
   crons: typeof crons;
   "feedback/mutation": typeof feedback_mutation;

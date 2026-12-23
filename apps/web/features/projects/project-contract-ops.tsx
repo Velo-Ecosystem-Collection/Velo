@@ -19,6 +19,7 @@ import { Button } from "@repo/ui/components/ui/button";
 import { Card, CardContent, CardHeader } from "@repo/ui/components/ui/card";
 import { NativeSelect, NativeSelectOption } from "@repo/ui/components/ui/native-select";
 import { Skeleton } from "@repo/ui/components/ui/skeleton";
+import { cn } from "@repo/ui/lib/utils";
 import { useAction, useMutation, usePaginatedQuery, useQuery } from "convex/react";
 import { AlertCircleIcon, LockKeyholeIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
 import Link from "next/link";
@@ -35,6 +36,11 @@ import {
   type ContractOpsEntry,
   type ContractOpsObservation,
 } from "./contract-ops-observations";
+import {
+  ContractOpsTtlRing,
+  formatContractOpsDuration,
+  type ContractOpsRingTone,
+} from "./contract-ops-ttl-ring";
 import { ContractOpsWarningSettings } from "./contract-ops-warning-settings";
 
 type ProjectContractOpsProps = {
@@ -149,12 +155,23 @@ type ContractOpsTracker = FunctionReturnType<
   typeof api.contract_ops.query.listByProject
 >["page"][number];
 
+function formatRelativeAge(timestamp: number, now: number): string {
+  const seconds = Math.max(0, Math.round((now - timestamp) / 1000));
+  if (seconds < 45) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} days ago`;
+}
+
 function ContractOpsObservationRow({
   trackerId,
   entry,
   observation,
   outcome,
   warning,
+  thresholdLedgers,
   now,
 }: {
   trackerId: Id<"contractOpsTrackers">;
@@ -162,81 +179,135 @@ function ContractOpsObservationRow({
   observation: ContractOpsObservation | undefined;
   outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported" | undefined;
   warning: ContractOpsTracker["warnings"]["instance"];
+  thresholdLedgers: number | null | undefined;
   now: number;
 }) {
   const title = entry === "instance" ? "Contract instance" : "WASM code";
   const headingId = `contractops-${trackerId}-${entry}`;
   const status = getContractOpsObservationStatus(entry, observation, outcome, now);
   const historical = status === "stale" || status === "unknown" || status === "unsupported";
+  const warningCurrent = isContractOpsWarningCurrent(warning, now);
+  const remaining = observation
+    ? Math.max(0, observation.liveUntilLedgerSeq - observation.observedLedger)
+    : undefined;
   const value = (field: number | undefined) =>
     field === undefined ? "Unavailable" : field.toLocaleString("en");
+  const tone: ContractOpsRingTone =
+    warningCurrent || status === "low_ttl"
+      ? "warning"
+      : historical || !observation
+        ? "muted"
+        : "live";
+  const ringLabel =
+    remaining === undefined
+      ? `${title}: no TTL reading`
+      : `${title}: ${remaining.toLocaleString("en")} ledgers remaining at read`;
 
   return (
-    <section className="grid gap-3 rounded-md border p-4" aria-labelledby={headingId}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 id={headingId} className="font-medium">
-          {title}
-        </h3>
-        <Badge
-          variant={
-            status === "live"
-              ? "success"
-              : status === "unsupported"
-                ? "gray"
-                : status === "stale"
-                  ? "warning"
-                  : "outline"
-          }
-        >
-          {observationStatusCopy[status]}
-        </Badge>
-        {isContractOpsWarningCurrent(warning, now) ? (
-          <Badge variant="warning">Low TTL warning</Badge>
+    <section
+      className={cn(
+        "group flex flex-col items-center gap-6 rounded-xl border bg-card/40 p-5 sm:flex-row sm:items-center",
+        "transition-colors duration-300 hover:border-foreground/20 hover:bg-card/70",
+        tone === "warning" && "border-amber-500/30",
+      )}
+      aria-labelledby={headingId}
+    >
+      <ContractOpsTtlRing
+        className="w-40 sm:w-44"
+        remainingLedgers={remaining}
+        thresholdLedgers={thresholdLedgers}
+        tone={tone}
+        label={ringLabel}
+      />
+      <div className="grid w-full min-w-0 gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 id={headingId} className="text-lg font-semibold tracking-tight">
+            {title}
+          </h3>
+          <Badge
+            variant={
+              status === "live"
+                ? "success"
+                : status === "unsupported"
+                  ? "gray"
+                  : status === "stale"
+                    ? "warning"
+                    : "outline"
+            }
+          >
+            {status === "live" ? (
+              <span className="relative mr-1.5 flex size-1.5" aria-hidden="true">
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-current opacity-60" />
+                <span className="relative inline-flex size-1.5 rounded-full bg-current" />
+              </span>
+            ) : null}
+            {observationStatusCopy[status]}
+          </Badge>
+          {warningCurrent ? <Badge variant="warning">Low TTL warning</Badge> : null}
+        </div>
+        {historical && observation ? (
+          <p className="text-sm text-muted-foreground">
+            Last known reading. The latest attempt did not provide a current value.
+          </p>
         ) : null}
+        <dl className="grid gap-3 text-sm">
+          <div className="grid gap-1">
+            <dt className="text-muted-foreground">Live until ledger</dt>
+            <dd className="font-mono text-2xl tabular-nums">
+              {value(observation?.liveUntilLedgerSeq)}
+            </dd>
+          </div>
+          <div className="grid gap-1">
+            <dt className="sr-only">Remaining ledgers at read</dt>
+            <dd
+              className={cn(
+                "text-base",
+                tone === "warning" ? "text-amber-400" : "text-muted-foreground",
+              )}
+            >
+              {remaining === undefined ? (
+                "Remaining ledgers unavailable"
+              ) : (
+                <>
+                  ≈ <span className="font-mono tabular-nums">{value(remaining)}</span> ledgers left
+                  <span className="text-muted-foreground">
+                    {" "}
+                    · ~{formatContractOpsDuration(remaining)}
+                  </span>
+                </>
+              )}
+            </dd>
+          </div>
+          <div className="grid gap-x-6 gap-y-2 border-t pt-3 text-xs sm:grid-cols-2">
+            <div>
+              <dt className="text-muted-foreground">Observed ledger</dt>
+              <dd className="font-mono">{value(observation?.observedLedger)}</dd>
+            </div>
+            <div>
+              <dt className="text-muted-foreground">Last successful read</dt>
+              <dd>
+                {observation ? (
+                  <time
+                    dateTime={new Date(observation.observedAt).toISOString()}
+                    title={formatRelativeAge(observation.observedAt, now)}
+                  >
+                    {formatContractOpsObservedAt(observation.observedAt)} UTC
+                  </time>
+                ) : (
+                  "Unavailable"
+                )}
+              </dd>
+            </div>
+          </div>
+        </dl>
       </div>
-      {historical && observation ? (
-        <p className="text-sm text-muted-foreground">
-          Last known reading. The latest attempt did not provide a current value.
-        </p>
-      ) : null}
-      <dl className="grid gap-x-6 gap-y-3 text-sm sm:grid-cols-2">
-        <div>
-          <dt className="text-muted-foreground">Live until ledger</dt>
-          <dd className="font-mono">{value(observation?.liveUntilLedgerSeq)}</dd>
-        </div>
-        <div>
-          <dt className="text-muted-foreground">Observed ledger</dt>
-          <dd className="font-mono">{value(observation?.observedLedger)}</dd>
-        </div>
-        <div>
-          <dt className="text-muted-foreground">Remaining ledgers at read</dt>
-          <dd className="font-mono">
-            {value(
-              observation
-                ? Math.max(0, observation.liveUntilLedgerSeq - observation.observedLedger)
-                : undefined,
-            )}
-          </dd>
-        </div>
-        <div>
-          <dt className="text-muted-foreground">Last successful read</dt>
-          <dd>
-            {observation ? (
-              <time dateTime={new Date(observation.observedAt).toISOString()}>
-                {formatContractOpsObservedAt(observation.observedAt)} UTC
-              </time>
-            ) : (
-              "Unavailable"
-            )}
-          </dd>
-        </div>
-      </dl>
     </section>
   );
 }
 
 function ContractOpsTrackerCard({
   tracker,
+  thresholdLedgers,
   now,
   canManage,
   busy,
@@ -244,6 +315,7 @@ function ContractOpsTrackerCard({
   onUntrack,
 }: {
   tracker: ContractOpsTracker;
+  thresholdLedgers: number | null | undefined;
   now: number;
   canManage: boolean;
   busy: boolean;
@@ -251,11 +323,29 @@ function ContractOpsTrackerCard({
   onUntrack: (trackerId: Id<"contractOpsTrackers">, contractId: string) => void;
 }) {
   const outcome = tracker.latestAttempt?.outcome;
+  const observations = [tracker.lastGoodInstance, tracker.lastGoodCode].filter(
+    (observation): observation is ContractOpsObservation => observation !== undefined,
+  );
+  const latestObservation = observations.reduce<ContractOpsObservation | undefined>(
+    (latest, observation) =>
+      latest === undefined || observation.observedAt > latest.observedAt ? observation : latest,
+    undefined,
+  );
 
   return (
-    <li className="grid gap-4 rounded-md border p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="font-mono text-sm break-all">{tracker.contractId}</p>
+    <li className="grid gap-4 overflow-hidden rounded-xl border bg-gradient-to-b from-card to-background p-4 shadow-sm transition-shadow duration-300 hover:shadow-lg sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-3 rounded-lg border bg-background/60 py-1.5 pr-1.5 pl-3">
+          <span className="font-mono text-sm text-muted-foreground" aria-hidden="true">
+            Contract
+          </span>
+          <p
+            className="min-w-0 rounded-md border border-violet-500/40 bg-violet-500/5 px-2.5 py-1 font-mono text-sm break-all"
+            title={tracker.contractId}
+          >
+            {tracker.contractId}
+          </p>
+        </div>
         {canManage ? (
           <div className="flex gap-2">
             <Button
@@ -265,7 +355,7 @@ function ContractOpsTrackerCard({
               disabled={busy}
               onClick={() => onRefresh(tracker.trackerId)}
             >
-              <RefreshCwIcon /> Refresh
+              <RefreshCwIcon className={cn(busy && "animate-spin")} /> Refresh
             </Button>
             <AlertDialog>
               <AlertDialogTrigger asChild>
@@ -335,6 +425,7 @@ function ContractOpsTrackerCard({
           observation={tracker.lastGoodInstance}
           outcome={tracker.linkEligible ? outcome : undefined}
           warning={tracker.warnings.instance}
+          thresholdLedgers={thresholdLedgers}
           now={now}
         />
         <ContractOpsObservationRow
@@ -343,9 +434,16 @@ function ContractOpsTrackerCard({
           observation={tracker.lastGoodCode}
           outcome={tracker.linkEligible ? outcome : undefined}
           warning={tracker.warnings.code}
+          thresholdLedgers={thresholdLedgers}
           now={now}
         />
       </div>
+      {latestObservation ? (
+        <p className="text-center font-mono text-xs text-muted-foreground">
+          Last observed ledger {latestObservation.observedLedger.toLocaleString("en")} · refreshed{" "}
+          {formatRelativeAge(latestObservation.observedAt, now)}
+        </p>
+      ) : null}
     </li>
   );
 }
@@ -361,6 +459,10 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
     api.contract_ops.query.listByProject,
     wallet.address && project ? { projectId: typedProjectId } : "skip",
     { initialNumItems: 20 },
+  );
+  const warningSettings = useQuery(
+    api.contract_ops.query.getWarningSettings,
+    wallet.address && project ? { projectId: typedProjectId } : "skip",
   );
   const [now, setNow] = useState(() => Date.now());
   const [selectedLinkId, setSelectedLinkId] = useState("");
@@ -471,32 +573,40 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
       />
 
       {canManage ? (
-        <Card>
-          <CardHeader>
-            <h2 className="text-lg font-semibold">Track a contract</h2>
-          </CardHeader>
-          <CardContent className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-            <div className="grid gap-2">
-              <label htmlFor="contractops-link" className="text-sm font-medium">
+        <section
+          className="grid gap-2 rounded-xl border bg-card/60 p-3 shadow-sm"
+          aria-labelledby="contractops-track-title"
+        >
+          <h2 id="contractops-track-title" className="sr-only">
+            Track a contract
+          </h2>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <div className="flex min-w-0 flex-1 items-center gap-3 rounded-lg border bg-background/60 px-3 py-1.5 transition-colors focus-within:border-violet-500/60">
+              <label htmlFor="contractops-link" className="sr-only">
                 Active Registry link
               </label>
+              <span className="font-mono text-sm text-muted-foreground" aria-hidden="true">
+                Contract
+              </span>
               {links === undefined ? (
                 <Skeleton className="h-9 w-full" />
               ) : links === null ? (
-                <p className="text-sm text-muted-foreground">
+                <span className="text-sm text-muted-foreground">
                   Registry links could not be loaded. Existing tracked contracts remain available.
-                </p>
+                </span>
               ) : activeLinks.length === 0 ? (
-                <p className="text-sm text-muted-foreground">
+                <span className="text-sm text-muted-foreground">
                   Add an active contract link in{" "}
                   <Link className="underline" href={`/projects/${projectId}/contracts`}>
                     Contracts
                   </Link>{" "}
                   before tracking.
-                </p>
+                </span>
               ) : (
                 <NativeSelect
                   id="contractops-link"
+                  wrapperClassName="min-w-0 flex-1"
+                  className="border-violet-500/40 font-mono"
                   value={effectiveLinkId ?? ""}
                   onChange={(event) => setSelectedLinkId(event.target.value)}
                   disabled={pending}
@@ -514,8 +624,8 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
                 {pending ? "Working…" : "Track contract"}
               </Button>
             ) : null}
-          </CardContent>
-        </Card>
+          </div>
+        </section>
       ) : null}
       {feedback ? (
         <p role="status" aria-live="polite" className="text-sm text-muted-foreground">
@@ -550,6 +660,7 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
                 <ContractOpsTrackerCard
                   key={tracker.trackerId}
                   tracker={tracker}
+                  thresholdLedgers={warningSettings?.thresholdLedgers}
                   now={now}
                   canManage={canManage}
                   busy={pending}

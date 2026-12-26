@@ -35,6 +35,13 @@ crons.interval(
   {},
 );
 
+crons.interval(
+  "check tracked Testnet contract TTLs",
+  { minutes: 1 },
+  internal.contract_ops.action.runScheduledChecks,
+  {},
+);
+
 crons.interval("export bounded telemetry outbox", { minutes: 1 }, exportTelemetry, { limit: 100 });
 crons.interval("expire telemetry diagnostics", { hours: 1 }, expireTelemetry, { limit: 100 });
 crons.interval("capture bounded telemetry gauges", { minutes: 1 }, captureTelemetryGauges, {});

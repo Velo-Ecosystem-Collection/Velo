@@ -1,8 +1,71 @@
 import { assertValidContractId } from "@repo/stellar/validation";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 
 import { internalMutation, mutation } from "../_generated/server";
 import { requireProjectRole } from "../playground_projects/helpers";
+import { contractOpsWarningSettingsValidator } from "./schema";
+
+const MAX_WARNING_THRESHOLD_LEDGERS = 1_000_000;
+const INITIAL_CHECK_DELAY_MS = 120_000;
+const LEGACY_ENROLLMENT_BATCH_SIZE = 25;
+
+export const updateWarningSettings = mutation({
+  args: {
+    projectId: v.id("projects"),
+    thresholdLedgers: v.union(v.number(), v.null()),
+  },
+  returns: contractOpsWarningSettingsValidator,
+  handler: async (ctx, args) => {
+    let access;
+    try {
+      access = await requireProjectRole(ctx, args.projectId, "editor");
+    } catch {
+      throw new Error("Project unavailable");
+    }
+
+    const thresholdLedgers = args.thresholdLedgers;
+    if (
+      thresholdLedgers !== null &&
+      (!Number.isSafeInteger(thresholdLedgers) ||
+        thresholdLedgers < 0 ||
+        thresholdLedgers > MAX_WARNING_THRESHOLD_LEDGERS)
+    ) {
+      throw new ConvexError("Threshold must be a whole number from 0 to 1,000,000 ledgers");
+    }
+
+    const currentPolicy = access.project.contractOpsWarningPolicy;
+    const current = {
+      thresholdLedgers: currentPolicy?.thresholdLedgers ?? null,
+      revision: currentPolicy?.revision ?? 0,
+    };
+    if (current.thresholdLedgers === thresholdLedgers) return current;
+
+    const settings = { thresholdLedgers, revision: current.revision + 1 };
+    await ctx.db.patch(args.projectId, { contractOpsWarningPolicy: settings });
+    return settings;
+  },
+});
+
+/** Make one bounded batch of legacy trackers eligible for scheduled checking. */
+export const enrollLegacyTrackers = internalMutation({
+  args: {},
+  returns: v.object({ enrolled: v.number() }),
+  handler: async (ctx) => {
+    const trackers = await ctx.db
+      .query("contractOpsTrackers")
+      .withIndex("by_next_check_at", (q) => q.eq("nextCheckAt", undefined))
+      .take(LEGACY_ENROLLMENT_BATCH_SIZE);
+
+    if (trackers.length === 0) return { enrolled: 0 };
+
+    const nextCheckAt = Date.now() + INITIAL_CHECK_DELAY_MS;
+    for (const tracker of trackers) {
+      await ctx.db.patch(tracker._id, { nextCheckAt });
+    }
+
+    return { enrolled: trackers.length };
+  },
+});
 
 export const startTracking = internalMutation({
   args: {
@@ -42,6 +105,7 @@ export const startTracking = internalMutation({
     }
 
     const now = Date.now();
+    const nextCheckAt = now + INITIAL_CHECK_DELAY_MS;
     return await ctx.db.insert("contractOpsTrackers", {
       projectId: args.projectId,
       projectContractId: projectContract._id,
@@ -49,6 +113,7 @@ export const startTracking = internalMutation({
       network: "testnet",
       createdAt: now,
       updatedAt: now,
+      nextCheckAt,
     });
   },
 });

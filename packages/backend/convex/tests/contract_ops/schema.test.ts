@@ -72,6 +72,59 @@ test("a tracker can be created before its first observation", async () => {
   expect(tracker?.latestAttempt).toBeUndefined();
   expect(tracker?.lastGoodInstance).toBeUndefined();
   expect(tracker?.lastGoodCode).toBeUndefined();
+  expect(tracker?.nextCheckAt).toBeUndefined();
+});
+
+test("the due index selects initialized trackers through the cutoff", async () => {
+  const t = convexTest(schema, modules);
+  const dueProjectId = await createProject(t, "contractops-due");
+  const futureProjectId = await createProject(t, "contractops-future");
+  const legacyProjectId = await createProject(t, "contractops-legacy");
+  const dueLinkId = await createProjectContract(t, dueProjectId);
+  const futureLinkId = await createProjectContract(t, futureProjectId);
+  const legacyLinkId = await createProjectContract(t, legacyProjectId);
+
+  await t.run(async (ctx) => {
+    await ctx.db.insert("contractOpsTrackers", {
+      projectId: dueProjectId,
+      projectContractId: dueLinkId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+      nextCheckAt: NOW + 120_000,
+    });
+    await ctx.db.insert("contractOpsTrackers", {
+      projectId: futureProjectId,
+      projectContractId: futureLinkId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+      nextCheckAt: NOW + 240_000,
+    });
+    await ctx.db.insert("contractOpsTrackers", {
+      projectId: legacyProjectId,
+      projectContractId: legacyLinkId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+  });
+
+  const dueTrackers = await t.run(
+    async (ctx) =>
+      await ctx.db
+        .query("contractOpsTrackers")
+        .withIndex("by_next_check_at", (q) =>
+          q.gt("nextCheckAt", undefined).lte("nextCheckAt", NOW + 120_000),
+        )
+        .take(10),
+  );
+
+  expect(dueTrackers).toHaveLength(1);
+  expect(dueTrackers[0]).toMatchObject({ projectId: dueProjectId, nextCheckAt: NOW + 120_000 });
 });
 
 test("partial and failed attempts preserve independent last good observations", async () => {

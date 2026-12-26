@@ -86,12 +86,13 @@ async function ownerProjects(ctx: QueryCtx, limit = 50) {
 }
 
 async function projectWithLogoUrl<T extends Doc<"projects">>(ctx: QueryCtx, project: T) {
+  const { contractOpsWarningPolicy: _contractOpsWarningPolicy, ...publicProject } = project;
   const logoUrl = project.logoStorageId
     ? ((await ctx.storage.getUrl(project.logoStorageId)) ?? undefined)
     : undefined;
 
   return {
-    ...project,
+    ...publicProject,
     logoUrl,
   };
 }
@@ -239,7 +240,9 @@ export const getBySlug = query({
       .query("projects")
       .withIndex("by_slug", (q) => q.eq("slug", args.slug))
       .unique();
-    return project?.retiredAt === undefined ? project : null;
+    if (!project || project.retiredAt !== undefined) return null;
+    const { contractOpsWarningPolicy: _contractOpsWarningPolicy, ...publicProject } = project;
+    return publicProject;
   },
 });
 

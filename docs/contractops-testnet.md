@@ -37,7 +37,58 @@ Compare each returned entry with the corresponding **Contract instance** or **WA
 | **Unknown** | ContractOps could not confirm a usable TTL in the latest attempt. Any retained value is historical and is shown separately from a confirmed current reading. |
 | **Unsupported** | The confirmed contract executable is not a supported WASM contract. |
 
-Remaining ledgers at read time equals `liveUntilLedgerSeq − observedLedger`. Zero remaining ledgers is valid when the entry remains live through the observed ledger. A `liveUntilLedgerSeq` value of zero is invalid for the current ledger and is reported as **Unknown**. A partial result can provide one entry while the other remains **Unknown**. A failed refresh preserves the last successful readings and reports the latest attempt’s status separately. ContractOps does not currently configure a low-TTL warning threshold.
+Remaining ledgers at read time equals `liveUntilLedgerSeq − observedLedger`. Zero remaining ledgers is valid when the entry remains live through the observed ledger. A `liveUntilLedgerSeq` value of zero is invalid for the current ledger and is reported as **Unknown**. A partial result can provide one entry while the other remains **Unknown**. A failed read preserves the last successful value and reports the latest attempt separately; a retained value is historical, not evidence that the entry is currently live or archived.
+
+Owners and editors can set a threshold from 0 through 1,000,000 whole ledgers, inclusive, or clear it. A warning qualifies when a fresh, verified entry has remaining TTL at or below the saved threshold. Instance and WASM code are evaluated independently. An unset or cleared threshold disables warnings while scheduled reads continue. An unchanged save leaves the policy revision unchanged; a changed value advances it once. After a threshold change, previous-revision warnings stay hidden until the next accepted observation evaluates the new policy. The dashboard shows **Threshold evaluation pending** during that interval. A fresh healthy reading resolves that entry’s warning slot; an unavailable, stale, or unverified latest entry reading suspends it. Repeated low readings reuse the same per-entry slot, so they do not create more warning records. The client hides an active warning at its exclusive five-minute deadline even if no new query arrives.
+
+## Scheduled checker behavior
+
+Convex runs the private Testnet checker once per minute. Each invocation first enrolls at most 25 legacy tracker rows that do not yet have a due time, then selects at most 12 due trackers and performs at most three reads concurrently. A newly tracked or accepted tracker observation is normally due again in two minutes. If a read is unavailable, the worker retries after two minutes, then four minutes, then at most five minutes; a complete or partial accepted read resets that retry sequence. Retired projects and trackers whose official Registry link is missing, inactive, or no longer matches are deferred without an RPC call.
+
+The worker emits one aggregate `contract_ops_scheduled_check` log per invocation. It contains `startedAtUtc`, `durationMs`, `status`, and the selected, completed, partial/unavailable, skipped, and failed counts. It does not include contract IDs, RPC URLs, credentials, or raw provider errors. A one-minute cron interval is not a promise that every tracker receives a read each minute: the nominal per-tracker interval is two minutes, and due work is bounded by the batch and concurrency limits.
+
+Manual tracking and refresh share a 30-second project cooldown. Do not use **Refresh** when collecting consecutive scheduled samples; it changes the observation and makes the schedule evidence ambiguous.
+
+## Troubleshooting
+
+| What you see | What it means and what to check |
+| --- | --- |
+| **No Low TTL warning** | Confirm the threshold is saved, the Registry link is active, and the entry’s latest successful observation is fresh. The warning appears only when that entry’s remaining ledgers are at or below the threshold. Instance and WASM code may differ. |
+| **Threshold evaluation pending** | The project setting changed after the last check. Wait for the next accepted scheduled read; the previous policy’s warning is intentionally hidden. |
+| **Unknown** or **Latest TTL read unavailable** | The latest attempt did not confirm a usable TTL for that entry. Check the attempt time and status, keep the last-good value labeled historical, and allow the scheduled retry. A zero or missing live-until value is not a usable TTL. |
+| **Stale** | The verified observation is at least five minutes old. Check for recent checker log events and nonzero failure, skipped, or partial/unavailable counts. A hosted schedule or deployment that has not been verified can also leave observations stale. |
+| **Registry link unavailable** | Current warnings are suppressed until the project has the same active official link again. The saved readings remain historical. |
+| **Unsupported** | The reader confirmed an executable outside the supported WASM contract path. ContractOps does not track it as a supported contract instance. |
+| **Manual refresh is delayed** | The project-wide 30-second read cooldown or an in-flight refresh lease is active. Use the displayed retry time before trying again. |
+
+## Reviewer procedure
+
+Use a dedicated Testnet qualification project and a contract with enough live TTL for two scheduled observations. Do not induce an outage on a shared deployment or public Testnet RPC.
+
+1. Record the candidate source SHA and the deployed web and Convex revisions. Confirm that the web app targets that Convex deployment and that the project has owner/editor and viewer accounts.
+2. Run the read-only smoke command. Keep the contract ID, paired instance/code keys, live-until values, observed ledger, remaining ledgers, and UTC time. Reject the fixture if either entry has no usable TTL or cannot remain live through the capture window.
+3. Confirm the contract has an active official Registry link in the project’s **Contracts** page. As an owner or editor, open **Observe → ContractOps**, track that link, and leave the tracker in place for review.
+4. First save a threshold below both current readings. Then choose a qualifying threshold with enough margin for the next two-minute check. To demonstrate one warning, choose a whole-ledger threshold at or above the lower remaining-TTL reading and below the other entry’s reading, with enough separation to remain so through both samples. If both entries qualify, capture one warning in each labeled entry region.
+5. Capture the saved threshold and the first low observation. Wait for two consecutive scheduled checks without using **Refresh**. Capture each card’s entry label, warning count, observed ledger, live-until ledger, remaining ledgers, and UTC observation time. Use scoped query/test output to confirm the same warning slot’s first-low timestamp across both checks; the screenshot alone shows warning cardinality, not its stored slot identity. Capture the matching aggregate checker log lines.
+6. Clear the threshold and capture that warnings are disabled. Sign in as a viewer and capture the read-only setting and warning state. Use scoped automated test output for foreign-project denial; do not put another project’s private data in screenshots or logs.
+7. For unavailable, stale, and recovery cases, use the deterministic ContractOps tests or an isolated qualification deployment. Label test-harness evidence separately from live Testnet evidence. Show historical values with their original timestamps and ledgers, and do not claim that an unavailable read proves health, expiration, or archival.
+8. Attach the sanitized screenshots, checker logs, focused test output, final source SHA, web and Convex deployment revisions, agreed base SHA, and all 18 sub-sprint commit SHAs to the public D2 PR. Include the hosted route and reviewer instructions through project membership. Never include passwords, session tokens, secret keys, private RPC URLs, or environment values.
+
+## D2 qualification record
+
+Keep these evidence items with the public D2 PR. Update the rows only after verifying the corresponding run or artifact; a local simulated browser result is not hosted Testnet evidence.
+
+| Evidence | Record |
+| --- | --- |
+| Hosted route and access | Pending hosted owner/editor and viewer access instructions. Share access through project membership; do not store credentials here. |
+| Scheduled checks | Pending two consecutive hosted runs with UTC times, per-entry ledgers/TTLs, screenshots, and sanitized aggregate logs. |
+| Warning lifecycle | Pending hosted threshold, deduplicated warning, clear, and recovery evidence. Deterministic test evidence must be labeled separately. |
+| Automated tests | **Verified locally on 2026-12-22:** `cd packages/backend && ./node_modules/.bin/vitest run convex/tests/contract_ops` passed 7 files and 66 tests; `cd apps/web && ./node_modules/.bin/playwright test --config=playwright.contractops.config.ts` passed 14 Chromium browser tests with simulated fixtures. Attach the full output and the D2 PR’s CI run link when the PR exists. |
+| Source and deployment | Record the D2 base SHA, final source SHA, deployed web and Convex revisions, and the 18 D2 commit SHAs in the public PR. |
+
+Representative backend case names passed: `legacy enrollment advances through bounded batches and ignores scheduled trackers`; `owners and editors save, clear, and revise warning thresholds`; `warning threshold writes reject invalid values and unauthorized projects`; `initial and repeated low readings persist one warning slot per entry`; `scheduled worker applies bounded unavailable backoff and resets after recovery`; and `scheduled outage recovery preserves warning identity and ages delayed readings`. Browser cases passed for viewer read-only access, threshold validation/save/clear, rejected-save retry, warning evaluation pending, inactive links, and stale transition without another read. The browser suite uses simulated fixtures and is not a live Testnet or hosted-scheduler demonstration.
+
+As of 2026-12-22, the local branch `instawards/contractops-ttl/week-2` has 17 D2 commits ahead of its tracked origin branch, with this operator-guide change as the latest commit. Its parent implementation revision is `8b5ccbcef925f6ffcbb5491be77077284b92d2f6`. GitHub returned no pull request for the branch and no push-triggered Actions run for its latest head. Hosted scheduled reads, reviewer access, screenshots, checker logs, deployment revisions, and PR-linked test output are therefore **pending**. The focused local test results above do not close any hosted or merge gate.
 
 ## D1 Testnet preflight record
 

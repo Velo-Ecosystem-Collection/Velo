@@ -65,6 +65,31 @@ test("owner can update project settings without changing registry metadata", asy
   expect(after?.status).toBe("registered");
 });
 
+test("project reads do not expose ContractOps warning policy", async () => {
+  const t = convexTest(schema, modules);
+  const ownerAddress = "GCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVYOJR";
+  const owner = asWallet(t, ownerAddress);
+  const projectId = await createProject(owner, ownerAddress, "warning-policy-projection");
+
+  await t.run(async (ctx) => {
+    await ctx.db.patch(projectId, {
+      contractOpsWarningPolicy: { thresholdLedgers: 120, revision: 3 },
+    });
+  });
+
+  const byId = await owner.query(api.projects.query.getById, { id: projectId });
+  const bySlug = await owner.query(api.projects.query.getBySlug, {
+    slug: "warning-policy-projection",
+  });
+  const byOwner = await owner.query(api.projects.query.listByOwner, {});
+
+  expect(byId?.name).toBe("Original Project");
+  expect(byId).not.toHaveProperty("contractOpsWarningPolicy");
+  expect(bySlug?.name).toBe("Original Project");
+  expect(bySlug).not.toHaveProperty("contractOpsWarningPolicy");
+  expect(byOwner[0]).not.toHaveProperty("contractOpsWarningPolicy");
+});
+
 test("a Registry project ID cannot be assigned to two Velo projects", async () => {
   const t = convexTest(schema, modules);
   const ownerAddress = "GCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVYOJR";

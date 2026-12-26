@@ -10,7 +10,7 @@ import type {
 } from "@repo/stellar/contract-ops-rpc";
 
 import { internal } from "../_generated/api";
-import { action } from "../_generated/server";
+import { action, internalAction } from "../_generated/server";
 import { getAuthenticatedIdentity } from "../auth/identity";
 
 const actionResultValidator = v.union(
@@ -71,6 +71,109 @@ async function observe(contractId: string): Promise<TestnetContractOpsTtlResult>
   });
 }
 
+const SCHEDULED_BATCH_SIZE = 12;
+const SCHEDULED_CONCURRENCY = 3;
+type ScheduledRunCounts = {
+  selected: number;
+  completed: number;
+  partialOrUnavailable: number;
+  skipped: number;
+  failed: number;
+};
+
+export const runScheduledChecks = internalAction({
+  args: {},
+  returns: v.object({
+    selected: v.number(),
+    completed: v.number(),
+    partialOrUnavailable: v.number(),
+    skipped: v.number(),
+    failed: v.number(),
+  }),
+  handler: async (ctx): Promise<ScheduledRunCounts> => {
+    const counts: ScheduledRunCounts = {
+      selected: 0,
+      completed: 0,
+      partialOrUnavailable: 0,
+      skipped: 0,
+      failed: 0,
+    };
+    const startedAtUtc = new Date().toISOString();
+    const startedAt = performance.now();
+    let status: "completed" | "failed" = "failed";
+
+    try {
+      await ctx.runMutation(internal.contract_ops.mutation.enrollLegacyTrackers, {});
+      const trackerIds: Id<"contractOpsTrackers">[] = await ctx.runQuery(
+        internal.contract_ops.action_internal.selectDueTrackers,
+        { now: Date.now(), limit: SCHEDULED_BATCH_SIZE },
+      );
+      counts.selected = trackerIds.length;
+
+      for (let offset = 0; offset < trackerIds.length; offset += SCHEDULED_CONCURRENCY) {
+        const results = await Promise.all(
+          trackerIds.slice(offset, offset + SCHEDULED_CONCURRENCY).map(async (trackerId) => {
+            try {
+              const claim = await ctx.runMutation(
+                internal.contract_ops.action_internal.claimScheduledRefresh,
+                { trackerId },
+              );
+              if (claim.status !== "claimed") {
+                return { status: claim.status === "busy" ? "skipped" : claim.status } as const;
+              }
+
+              let reading: TestnetContractOpsTtlResult;
+              try {
+                reading = await observe(claim.contractId);
+              } catch {
+                reading = { ok: false, reason: "rpc_unavailable" };
+              }
+              const completed = await ctx.runMutation(
+                internal.contract_ops.action_internal.completeRefresh,
+                {
+                  trackerId: claim.trackerId,
+                  leaseToken: claim.leaseToken,
+                  outcome: safeReaderOutcome(reading).outcome,
+                  instance: reading.ok ? storedObservation(reading.instance) : undefined,
+                  code: reading.ok ? storedObservation(reading.code) : undefined,
+                },
+              );
+              if (completed.status === "stale") return { status: "skipped" } as const;
+              return {
+                status: "completed",
+                partialOrUnavailable: !reading.ok || reading.outcome !== "success",
+              } as const;
+            } catch {
+              return { status: "failed" } as const;
+            }
+          }),
+        );
+
+        for (const result of results) {
+          if (result.status === "completed") {
+            counts.completed += 1;
+            if (result.partialOrUnavailable) counts.partialOrUnavailable += 1;
+          } else if (result.status === "failed") {
+            counts.failed += 1;
+          } else {
+            counts.skipped += 1;
+          }
+        }
+      }
+
+      status = "completed";
+      return counts;
+    } finally {
+      console.info("contract_ops_scheduled_check", {
+        startedAtUtc,
+        durationMs: Math.round(performance.now() - startedAt),
+        status,
+        ...counts,
+      });
+    }
+  },
+});
+
 export const startTracking = action({
   args: {
     projectId: v.id("projects"),
@@ -128,7 +231,7 @@ export const refresh = action({
       return { status: authorizationFailure(error) ? "unauthorized" : "unavailable" };
     }
     if (claim.status !== "claimed") return claim;
-    if (claim.mode !== "refresh") return { status: "unavailable" };
+    if (claim.mode !== "refresh" || !claim.leaseToken) return { status: "unavailable" };
     const target: ClaimedTarget = {
       projectContractId: claim.projectContractId,
       contractId: claim.contractId,
@@ -137,10 +240,8 @@ export const refresh = action({
     };
     const reading = await observe(target.contractId);
     const completed = await ctx.runMutation(internal.contract_ops.action_internal.completeRefresh, {
-      projectId: args.projectId,
-      ...target,
       trackerId: claim.trackerId,
-      trackerUpdatedAt: claim.trackerUpdatedAt,
+      leaseToken: claim.leaseToken,
       outcome: safeReaderOutcome(reading).outcome,
       instance: reading.ok ? storedObservation(reading.instance) : undefined,
       code: reading.ok ? storedObservation(reading.code) : undefined,

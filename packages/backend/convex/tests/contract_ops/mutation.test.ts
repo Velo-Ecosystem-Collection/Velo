@@ -63,6 +63,214 @@ async function createProjectContract(
   });
 }
 
+test("legacy enrollment advances through bounded batches and ignores scheduled trackers", async () => {
+  const t = convexTest(schema, modules);
+  const projectId = await createProject(t, "contractops-enrollment-batches");
+  const trackers = await t.run(async (ctx) => {
+    const ids: Id<"contractOpsTrackers">[] = [];
+    for (let index = 0; index < 27; index += 1) {
+      const projectContractId = await ctx.db.insert("projectContracts", {
+        projectId,
+        ownerAddress: OWNER,
+        registryProjectId: index + 1,
+        contractId: CONTRACT_ID,
+        status: "active",
+        createdAt: NOW,
+        updatedAt: NOW,
+      });
+      ids.push(
+        await ctx.db.insert("contractOpsTrackers", {
+          projectId,
+          projectContractId,
+          contractId: CONTRACT_ID,
+          network: "testnet",
+          createdAt: NOW,
+          updatedAt: NOW,
+        }),
+      );
+    }
+    const scheduledLinkId = await ctx.db.insert("projectContracts", {
+      projectId,
+      ownerAddress: OWNER,
+      registryProjectId: 100,
+      contractId: CONTRACT_ID,
+      status: "active",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await ctx.db.insert("contractOpsTrackers", {
+      projectId,
+      projectContractId: scheduledLinkId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+      nextCheckAt: Date.now() + 600_000,
+    });
+    return ids;
+  });
+
+  const enrollmentStartedAt = Date.now();
+  const batchCounts = await Promise.all(
+    Array.from({ length: 2 }, () =>
+      t.mutation(internal.contract_ops.mutation.enrollLegacyTrackers, {}),
+    ),
+  );
+
+  expect(batchCounts.every(({ enrolled }) => enrolled <= 25)).toBe(true);
+  expect(batchCounts.reduce((total, { enrolled }) => total + enrolled, 0)).toBe(trackers.length);
+
+  const scheduledTrackers = await t.run(
+    async (ctx) =>
+      await ctx.db
+        .query("contractOpsTrackers")
+        .withIndex("by_next_check_at", (q) => q.gt("nextCheckAt", undefined))
+        .take(40),
+  );
+  expect(scheduledTrackers).toHaveLength(28);
+  const enrolledTrackers = scheduledTrackers.filter(({ _id }) => trackers.includes(_id));
+  expect(enrolledTrackers).toHaveLength(trackers.length);
+  expect(
+    enrolledTrackers.every(
+      ({ nextCheckAt }) =>
+        nextCheckAt !== undefined &&
+        nextCheckAt >= enrollmentStartedAt + 120_000 &&
+        nextCheckAt <= Date.now() + 120_000,
+    ),
+  ).toBe(true);
+
+  await expect(
+    t.mutation(internal.contract_ops.mutation.enrollLegacyTrackers, {}),
+  ).resolves.toEqual({ enrolled: 0 });
+});
+
+test("legacy enrollment includes retired projects and trackers with unavailable links", async () => {
+  const t = convexTest(schema, modules);
+  const projectId = await createProject(t, "contractops-enrollment-ineligible");
+  const { missingLinkTrackerId, inactiveTrackerId } = await t.run(async (ctx) => {
+    const missingLinkId = await ctx.db.insert("projectContracts", {
+      projectId,
+      ownerAddress: OWNER,
+      registryProjectId: 1,
+      contractId: CONTRACT_ID,
+      status: "active",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const inactiveLinkId = await ctx.db.insert("projectContracts", {
+      projectId,
+      ownerAddress: OWNER,
+      registryProjectId: 2,
+      contractId: CONTRACT_ID,
+      status: "pending_remove",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const missingLinkTrackerId = await ctx.db.insert("contractOpsTrackers", {
+      projectId,
+      projectContractId: missingLinkId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const inactiveTrackerId = await ctx.db.insert("contractOpsTrackers", {
+      projectId,
+      projectContractId: inactiveLinkId,
+      contractId: CONTRACT_ID,
+      network: "testnet",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await ctx.db.delete("projectContracts", missingLinkId);
+    await ctx.db.patch(projectId, { retiredAt: NOW });
+    return { missingLinkTrackerId, inactiveTrackerId };
+  });
+
+  await expect(
+    t.mutation(internal.contract_ops.mutation.enrollLegacyTrackers, {}),
+  ).resolves.toEqual({ enrolled: 2 });
+
+  const trackers = await t.run(async (ctx) => ({
+    missing: await ctx.db.get("contractOpsTrackers", missingLinkTrackerId),
+    inactive: await ctx.db.get("contractOpsTrackers", inactiveTrackerId),
+  }));
+  expect(trackers.missing?.nextCheckAt).toBeGreaterThan(Date.now());
+  expect(trackers.inactive?.nextCheckAt).toBeGreaterThan(Date.now());
+});
+
+test("enrollment preserves observations and an in-flight refresh completion fence", async () => {
+  const t = convexTest(schema, modules);
+  const projectId = await createProject(t, "contractops-enrollment-refresh");
+  const projectContractId = await createProjectContract(t, projectId);
+  const trackerId = await t.run(
+    async (ctx) =>
+      await ctx.db.insert("contractOpsTrackers", {
+        projectId,
+        projectContractId,
+        contractId: CONTRACT_ID,
+        network: "testnet",
+        latestAttempt: { outcome: "unavailable", attemptedAt: NOW + 1 },
+        lastGoodInstance: {
+          liveUntilLedgerSeq: 120,
+          observedLedger: 100,
+          observedAt: NOW,
+          wasmHash: "a".repeat(64),
+        },
+        lastGoodCode: {
+          liveUntilLedgerSeq: 140,
+          observedLedger: 101,
+          observedAt: NOW,
+          wasmHash: "a".repeat(64),
+        },
+        createdAt: NOW,
+        updatedAt: NOW + 1,
+      }),
+  );
+  const claim = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.action_internal.claimRefreshAction,
+    { projectId, trackerId },
+  );
+  expect(claim.status).toBe("claimed");
+  if (claim.status !== "claimed" || claim.mode !== "refresh") {
+    throw new Error("Expected a claimed ContractOps refresh");
+  }
+
+  await t.mutation(internal.contract_ops.mutation.enrollLegacyTrackers, {});
+
+  const trackerAfterEnrollment = await t.run(
+    async (ctx) => await ctx.db.get("contractOpsTrackers", trackerId),
+  );
+  expect(trackerAfterEnrollment).toMatchObject({
+    updatedAt: NOW + 1,
+    latestAttempt: { outcome: "unavailable", attemptedAt: NOW + 1 },
+    lastGoodInstance: { liveUntilLedgerSeq: 120, observedLedger: 100 },
+    lastGoodCode: { liveUntilLedgerSeq: 140, observedLedger: 101 },
+  });
+
+  const completion = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.action_internal.completeRefresh,
+    {
+      trackerId,
+      leaseToken: claim.leaseToken,
+      outcome: "success",
+      instance: {
+        liveUntilLedgerSeq: 130,
+        observedLedger: 110,
+        observedAt: claim.claimedAt,
+        wasmHash: "a".repeat(64),
+      },
+      code: {
+        liveUntilLedgerSeq: 150,
+        observedLedger: 111,
+        observedAt: claim.claimedAt,
+        wasmHash: "a".repeat(64),
+      },
+    },
+  );
+  expect(completion).toEqual({ status: "completed", trackerId });
+});
+
 test("owners and editors can start tracking an active project contract", async () => {
   const t = convexTest(schema, modules);
   const projectId = await createProject(t, "contractops-start-roles");
@@ -102,6 +310,7 @@ test("owners and editors can start tracking an active project contract", async (
     createdAt: expect.any(Number),
     updatedAt: expect.any(Number),
   });
+  expect(tracker?.nextCheckAt).toBe((tracker?.updatedAt ?? 0) + 120_000);
   expect(tracker?.latestAttempt).toBeUndefined();
 });
 
@@ -151,6 +360,7 @@ test("retry returns the existing tracker without changing observations or timest
         },
         createdAt: NOW,
         updatedAt: NOW + 10,
+        nextCheckAt: NOW + 120_000,
       }),
   );
 
@@ -165,6 +375,7 @@ test("retry returns the existing tracker without changing observations or timest
 
   expect(returnedId).toBe(trackerId);
   expect(tracker?.updatedAt).toBe(NOW + 10);
+  expect(tracker?.nextCheckAt).toBe(NOW + 120_000);
   expect(tracker?.latestAttempt).toEqual({ outcome: "unavailable", attemptedAt: NOW + 10 });
   expect(tracker?.lastGoodInstance?.liveUntilLedgerSeq).toBe(120);
 });

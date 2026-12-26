@@ -8,6 +8,7 @@ import type {
 } from "@/features/projects/gas-ui";
 
 export const GAS_E2E_STORAGE_KEY = "velo:e2e:gas-fixture";
+const CONTRACT_OPS_WARNING_SETTINGS_STORAGE_KEY = "velo:e2e:contractops-warning-settings";
 const checkoutFixtureExpiresAt = Date.now() + 30 * 60_000;
 
 export type GasFixtureSession =
@@ -34,6 +35,7 @@ export type GasFixtureScenario =
   | "contractops-empty"
   | "contractops-read-error"
   | "contractops-lifecycle"
+  | "contractops-policy-denial"
   | "balance-failure"
   | "balance-account-not-found"
   | "balance-cooldown";
@@ -107,6 +109,12 @@ type ContractOpsFixtureTracker = {
   projectContractId: string;
   contractId: string;
   network: "testnet";
+  linkEligible: boolean;
+  warningEvaluationPending: boolean;
+  warnings: {
+    instance?: { state: "active"; firstLowAt: number; lastLowAt: number; currentUntil: number };
+    code?: { state: "active"; firstLowAt: number; lastLowAt: number; currentUntil: number };
+  };
   latestAttempt?: {
     outcome: "success" | "instance_only" | "code_only" | "unavailable" | "unsupported";
     attemptedAt: number;
@@ -124,6 +132,11 @@ type ContractOpsFixtureTracker = {
     wasmHash: string;
   };
 };
+
+type ContractOpsWarningSettings = Record<
+  GasFixtureProjectId,
+  { thresholdLedgers: number | null; revision: number }
+>;
 
 const OWNER_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 const EDITOR_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHG";
@@ -380,6 +393,47 @@ function readInitialConfig(): GasFixtureConfig {
   return { session: "disconnected", projectId: "project-gas-owner", scenario: "default" };
 }
 
+function readInitialContractOpsWarningSettings(): ContractOpsWarningSettings {
+  const defaults: ContractOpsWarningSettings = {
+    "project-gas-owner": { thresholdLedgers: null, revision: 0 },
+    "project-gas-member": { thresholdLedgers: 20_000, revision: 1 },
+  };
+  if (typeof window === "undefined") return defaults;
+
+  try {
+    const stored = JSON.parse(
+      window.localStorage.getItem(CONTRACT_OPS_WARNING_SETTINGS_STORAGE_KEY) ?? "null",
+    ) as Partial<
+      Record<GasFixtureProjectId, { thresholdLedgers?: unknown; revision?: unknown }>
+    > | null;
+    if (!stored) return defaults;
+
+    const settings = { ...defaults };
+    for (const projectId of ["project-gas-owner", "project-gas-member"] as const) {
+      const value = stored[projectId];
+      if (
+        value &&
+        (value.thresholdLedgers === null ||
+          (typeof value.thresholdLedgers === "number" &&
+            Number.isSafeInteger(value.thresholdLedgers) &&
+            value.thresholdLedgers >= 0 &&
+            value.thresholdLedgers <= 1_000_000)) &&
+        typeof value.revision === "number" &&
+        Number.isSafeInteger(value.revision) &&
+        value.revision >= 0
+      ) {
+        settings[projectId] = {
+          thresholdLedgers: value.thresholdLedgers,
+          revision: value.revision,
+        };
+      }
+    }
+    return settings;
+  } catch {
+    return defaults;
+  }
+}
+
 function clone<T>(value: T): T {
   return structuredClone(value);
 }
@@ -419,6 +473,7 @@ export class GasFixtureStore {
   private existingProjectManualRelayerReady = false;
   private contractOpsLifecycleTrackers: ContractOpsFixtureTracker[] = [];
   private contractOpsRefreshCount = 0;
+  private contractOpsWarningSettings = readInitialContractOpsWarningSettings();
   private connectionCount = 1;
   private isConnected = this.config.session !== "disconnected";
 
@@ -466,6 +521,11 @@ export class GasFixtureStore {
     this.existingProjectManualRelayerReady = false;
     this.contractOpsLifecycleTrackers = [];
     this.contractOpsRefreshCount = 0;
+    this.contractOpsWarningSettings = {
+      "project-gas-owner": { thresholdLedgers: null, revision: 0 },
+      "project-gas-member": { thresholdLedgers: 20_000, revision: 1 },
+    };
+    window.localStorage.removeItem(CONTRACT_OPS_WARNING_SETTINGS_STORAGE_KEY);
     this.queries.clear();
     this.pagination.clear();
     for (const call of this.calls) {
@@ -773,8 +833,10 @@ export class GasFixtureStore {
     const completion = this.pending.get(call.id);
     this.pending.delete(call.id);
     if (
-      call.functionName === "gas/mutations:updatePolicy" &&
-      this.config.scenario === "policy-denial"
+      (call.functionName === "gas/mutations:updatePolicy" &&
+        this.config.scenario === "policy-denial") ||
+      (call.functionName === "contract_ops/mutation:updateWarningSettings" &&
+        this.config.scenario === "contractops-policy-denial")
     ) {
       completion?.reject({ data: { code: "daily_cap_below_effective_usage" } });
     } else {
@@ -862,6 +924,8 @@ export class GasFixtureStore {
               role,
             }
           : null;
+      case "contract_ops/query:getWarningSettings":
+        return projectId && role ? clone(this.contractOpsWarningSettings[projectId]) : null;
       case "project_contracts/query:listByProject":
         return projectId && role && !config.session.startsWith("settings-")
           ? [
@@ -1073,11 +1137,39 @@ export class GasFixtureStore {
       return clone(this.contractOpsLifecycleTrackers);
     }
     if (this.config.scenario === "contractops-empty") return [];
+    const thresholdLedgers = this.contractOpsWarningSettings[projectId].thresholdLedgers;
     return Array.from({ length: projectId === "project-gas-owner" ? 25 : 2 }, (_, index) => ({
       trackerId: `tracker-${projectId}-${index}`,
       projectContractId: `project-contract-${projectId}-${index}`,
       contractId: index % 2 === 0 ? VALID_CONTRACT_ID : SECOND_VALID_CONTRACT_ID,
       network: "testnet" as const,
+      linkEligible: index !== 2,
+      warningEvaluationPending: thresholdLedgers !== null && index === 1,
+      warnings:
+        thresholdLedgers !== null && index === 0
+          ? {
+              ...(10_000 <= thresholdLedgers
+                ? {
+                    instance: {
+                      state: "active" as const,
+                      firstLowAt: OBSERVED_AT,
+                      lastLowAt: OBSERVED_AT,
+                      currentUntil: OBSERVED_AT + 5 * 60_000,
+                    },
+                  }
+                : {}),
+              ...(20_000 <= thresholdLedgers
+                ? {
+                    code: {
+                      state: "active" as const,
+                      firstLowAt: OBSERVED_AT,
+                      lastLowAt: OBSERVED_AT,
+                      currentUntil: OBSERVED_AT + 5 * 60_000,
+                    },
+                  }
+                : {}),
+            }
+          : {},
       latestAttempt: { outcome: "success" as const, attemptedAt: OBSERVED_AT },
       lastGoodInstance: {
         liveUntilLedgerSeq: 1_010_000 + index,
@@ -1101,9 +1193,12 @@ export class GasFixtureStore {
         projectContractId: "project-contract-project-gas-owner-active",
         contractId: VALID_CONTRACT_ID,
         network: "testnet",
+        linkEligible: true,
+        warningEvaluationPending: false,
+        warnings: {},
         latestAttempt: { outcome: "success", attemptedAt: Date.now() },
         lastGoodInstance: {
-          liveUntilLedgerSeq: 1_010_000,
+          liveUntilLedgerSeq: 1_000_100,
           observedLedger: 1_000_000,
           observedAt: Date.now(),
           wasmHash: INNER_HASH,
@@ -1115,6 +1210,7 @@ export class GasFixtureStore {
           wasmHash: INNER_HASH,
         },
       };
+      this.updateLifecycleWarnings(tracker);
       this.contractOpsLifecycleTrackers = [tracker];
       this.notify();
       return { status: "tracked", trackerId: tracker.trackerId };
@@ -1123,16 +1219,25 @@ export class GasFixtureStore {
       const tracker = this.contractOpsLifecycleTrackers[0];
       if (tracker) {
         const attemptedAt = Date.now();
-        if (this.contractOpsRefreshCount === 0) {
-          tracker.latestAttempt = { outcome: "instance_only", attemptedAt };
+        if (this.contractOpsRefreshCount < 2) {
+          const observedLedger = 1_001_000 + this.contractOpsRefreshCount * 1_000;
+          tracker.latestAttempt = { outcome: "success", attemptedAt };
           tracker.lastGoodInstance = {
-            liveUntilLedgerSeq: 1_011_000,
-            observedLedger: 1_001_000,
+            liveUntilLedgerSeq: observedLedger + 100,
+            observedLedger,
             observedAt: attemptedAt,
             wasmHash: INNER_HASH,
           };
+          tracker.lastGoodCode = {
+            liveUntilLedgerSeq: 1_020_000,
+            observedLedger,
+            observedAt: attemptedAt,
+            wasmHash: INNER_HASH,
+          };
+          this.updateLifecycleWarnings(tracker);
         } else {
           tracker.latestAttempt = { outcome: "unavailable", attemptedAt };
+          tracker.warnings = {};
         }
         this.contractOpsRefreshCount += 1;
         this.notify();
@@ -1143,6 +1248,32 @@ export class GasFixtureStore {
       this.contractOpsLifecycleTrackers = [];
       this.notify();
       return null;
+    }
+    if (call.functionName === "contract_ops/mutation:updateWarningSettings") {
+      const args = call.args as {
+        projectId: GasFixtureProjectId;
+        thresholdLedgers: number | null;
+      };
+      const current = this.contractOpsWarningSettings[args.projectId];
+      if (current.thresholdLedgers !== args.thresholdLedgers) {
+        this.contractOpsWarningSettings[args.projectId] = {
+          thresholdLedgers: args.thresholdLedgers,
+          revision: current.revision + 1,
+        };
+        window.localStorage.setItem(
+          CONTRACT_OPS_WARNING_SETTINGS_STORAGE_KEY,
+          JSON.stringify(this.contractOpsWarningSettings),
+        );
+        if (args.projectId === "project-gas-owner") {
+          for (const tracker of this.contractOpsLifecycleTrackers) {
+            tracker.warnings = {};
+            tracker.warningEvaluationPending =
+              args.thresholdLedgers !== null && tracker.linkEligible;
+          }
+        }
+      }
+      this.notify();
+      return this.contractOpsWarningSettings[args.projectId];
     }
     if (call.functionName === "playground_projects/mutations:upsertMember") {
       const args = call.args as {
@@ -1365,6 +1496,42 @@ export class GasFixtureStore {
     throw new Error(`Unexpected Gas E2E fixture completion: ${call.functionName}`);
   }
 
+  private updateLifecycleWarnings(tracker: ContractOpsFixtureTracker) {
+    const thresholdLedgers = this.contractOpsWarningSettings["project-gas-owner"].thresholdLedgers;
+    const previousWarnings = tracker.warnings;
+    tracker.warningEvaluationPending = false;
+    tracker.warnings = {};
+    if (thresholdLedgers === null || !tracker.linkEligible) return;
+
+    const observedAt = tracker.latestAttempt?.attemptedAt ?? Date.now();
+    if (
+      tracker.lastGoodInstance &&
+      tracker.latestAttempt?.outcome !== "unavailable" &&
+      tracker.lastGoodInstance.liveUntilLedgerSeq - tracker.lastGoodInstance.observedLedger <=
+        thresholdLedgers
+    ) {
+      tracker.warnings.instance = {
+        state: "active",
+        firstLowAt: previousWarnings.instance?.firstLowAt ?? observedAt,
+        lastLowAt: observedAt,
+        currentUntil: tracker.lastGoodInstance.observedAt + 5 * 60_000,
+      };
+    }
+    if (
+      tracker.lastGoodCode &&
+      tracker.latestAttempt?.outcome === "success" &&
+      tracker.lastGoodCode.liveUntilLedgerSeq - tracker.lastGoodCode.observedLedger <=
+        thresholdLedgers
+    ) {
+      tracker.warnings.code = {
+        state: "active",
+        firstLowAt: previousWarnings.code?.firstLowAt ?? observedAt,
+        lastLowAt: observedAt,
+        currentUntil: tracker.lastGoodCode.observedAt + 5 * 60_000,
+      };
+    }
+  }
+
   private logsFor(projectId: GasFixtureProjectId): GasLogSnapshot[] {
     return projectId === "project-gas-owner"
       ? clone(activityLogs)
@@ -1378,10 +1545,12 @@ export class GasFixtureStore {
       "playground_projects/queries:getMyAccess",
       "playground_projects/queries:listMembers",
       "projects/query:getById",
+      "contract_ops/query:getWarningSettings",
       "contract_ops/query:listByProject",
       "contract_ops/action:startTracking",
       "contract_ops/action:refresh",
       "contract_ops/mutation:stopTracking",
+      "contract_ops/mutation:updateWarningSettings",
       "projects/query:listApiKeys",
       "project_contracts/query:listByProject",
       "contract_events/query:listByProject",

@@ -6,6 +6,7 @@ import {
   deriveContractInstanceKey,
 } from "@repo/stellar/contract-ops-ledger-keys";
 import { readTestnetContractOpsTtl } from "@repo/stellar/contract-ops-rpc";
+import { Networks, SorobanDataBuilder, Transaction, xdr } from "@stellar/stellar-sdk";
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
@@ -15,12 +16,19 @@ import type { TestnetContractOpsTtlResult } from "@repo/stellar/contract-ops-rpc
 import { api, internal } from "../../_generated/api";
 import schema from "../../schema";
 
-vi.mock("@repo/stellar/contract-ops-rpc", () => ({
-  readTestnetContractOpsTtl: vi.fn(),
-}));
+vi.mock("@repo/stellar/contract-ops-rpc", async () => {
+  const actual = await vi.importActual<typeof import("@repo/stellar/contract-ops-rpc")>(
+    "@repo/stellar/contract-ops-rpc",
+  );
+  return { ...actual, readTestnetContractOpsTtl: vi.fn() };
+});
 
 beforeEach(() => vi.clearAllMocks());
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 const modules = import.meta.glob("../../**/*.ts");
 const OWNER = "GCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVYOJR";
@@ -39,6 +47,112 @@ const STORED_OBSERVATION = {
   observedAt: OBSERVATION.observedAt,
   wasmHash: OBSERVATION.wasmHash,
 };
+
+function rpcResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), { status: 200 });
+}
+
+function rpcEnvelope(result: unknown) {
+  return rpcResponse({ jsonrpc: "2.0", id: 1, result });
+}
+
+function accountLedgerRow(sourceAddress: string) {
+  const key = xdr.LedgerKey.account(
+    new xdr.LedgerKeyAccount({
+      accountId: Keypair.fromPublicKey(sourceAddress).xdrAccountId(),
+    }),
+  );
+  const entry = new xdr.AccountEntry({
+    accountId: key.account().accountId(),
+    balance: xdr.Int64.fromString("10000000"),
+    seqNum: xdr.Int64.fromString("9007199254740993"),
+    numSubEntries: 0,
+    inflationDest: null,
+    flags: 0,
+    homeDomain: "",
+    thresholds: Buffer.alloc(4),
+    signers: [],
+    ext: new xdr.AccountEntryExt(0),
+  });
+  return { key: key.toXDR("base64"), xdr: xdr.LedgerEntryData.account(entry).toXDR("base64") };
+}
+
+function archivalLedgerRow() {
+  const key = xdr.LedgerKey.configSetting(
+    new xdr.LedgerKeyConfigSetting({
+      configSettingId: xdr.ConfigSettingId.configSettingStateArchival(),
+    }),
+  );
+  const settings = new xdr.StateArchivalSettings({
+    maxEntryTtl: 10_000,
+    minTemporaryTtl: 100,
+    minPersistentTtl: 100,
+    persistentRentRateDenominator: xdr.Int64.fromString("1"),
+    tempRentRateDenominator: xdr.Int64.fromString("1"),
+    maxEntriesToArchive: 100,
+    liveSorobanStateSizeWindowSampleSize: 1,
+    liveSorobanStateSizeWindowSamplePeriod: 1,
+    evictionScanSize: 1,
+    startingEvictionScanLevel: 0,
+  });
+  const data = xdr.LedgerEntryData.configSetting(
+    xdr.ConfigSettingEntry.configSettingStateArchival(settings),
+  );
+  return { key: key.toXDR("base64"), xdr: data.toXDR("base64") };
+}
+
+function installExtensionSimulationRpc(
+  sourceAddress = OWNER,
+  options: { holdSimulation?: boolean; failSimulation?: boolean } = {},
+) {
+  let markSimulationStarted!: () => void;
+  let releaseSimulation!: () => void;
+  const simulationStarted = new Promise<void>((resolve) => {
+    markSimulationStarted = resolve;
+  });
+  const simulationReleased = new Promise<void>((resolve) => {
+    releaseSimulation = resolve;
+  });
+  const fetcher = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const request = JSON.parse(String(init?.body)) as {
+      method: string;
+      params?: { transaction?: string };
+    };
+    if (request.method === "getNetwork") {
+      return rpcEnvelope({ passphrase: Networks.TESTNET });
+    }
+    if (request.method === "getLedgerEntries") {
+      return rpcEnvelope({
+        latestLedger: 205,
+        entries: [accountLedgerRow(sourceAddress), archivalLedgerRow()],
+      });
+    }
+    if (request.method === "simulateTransaction" && request.params?.transaction) {
+      markSimulationStarted();
+      if (options.holdSimulation) await simulationReleased;
+      if (options.failSimulation) {
+        return rpcEnvelope({ error: "simulation rejected" });
+      }
+      const envelope = xdr.TransactionEnvelope.fromXDR(request.params.transaction, "base64");
+      if (envelope.switch().name !== "envelopeTypeTx") throw new Error("Unexpected envelope");
+      const data = envelope.v1().tx().ext().sorobanData();
+      const footprint = data.resources().footprint();
+      const simulatedData = new SorobanDataBuilder()
+        .setFootprint(footprint.readOnly(), footprint.readWrite())
+        .setResourceFee(12_345)
+        .build();
+      return rpcEnvelope({
+        latestLedger: 206,
+        transactionData: simulatedData.toXDR("base64"),
+        minResourceFee: "12345",
+      });
+    }
+    throw new Error(`Unexpected RPC method ${request.method}`);
+  }) as typeof fetch;
+  vi.stubEnv("STELLAR_RPC_URL", "https://contractops-test.example/rpc");
+  vi.stubGlobal("fetch", fetcher);
+  return { simulationStarted, releaseSimulation };
+}
 
 function asWallet(t: ReturnType<typeof convexTest>, address: string) {
   return t.withIdentity({
@@ -513,11 +627,205 @@ async function verifiedPreparation(
     sourceAddress,
   });
   if (target.status !== "verified") throw new Error("Expected verified extension target");
-  return { target, preparedHash: "b".repeat(64), expiresAt: Date.now() + 60_000 };
+  return {
+    target,
+    preparedHash: "b".repeat(64),
+    expiresAt: Date.now() + 60_000,
+    intent: {
+      extendTo: 1_000,
+      simulationLedger: 201,
+      inclusionFeeStroops: 100,
+      resourceFeeStroops: "12345",
+      totalFeeStroops: 12_445,
+    },
+  };
 }
 
 const { storeExtensionPreparation, claimExtensionPreparation } =
   internal.contract_ops.action_internal;
+
+test.each(["instance", "code"] as const)(
+  "prepares the verified %s entry and stores the simulated wallet review",
+  async (entryKind) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(OBSERVATION.observedAt);
+    const t = convexTest(schema, modules);
+    const tracked = await seedExtensionHash(t);
+    const observation = {
+      ...OBSERVATION,
+      observedLedger: 201,
+      remainingLedgers: 39,
+      observedAt: Date.now(),
+    };
+    setReading({ ok: true, outcome: "success", instance: observation, code: observation });
+    installExtensionSimulationRpc();
+
+    const result = await asWallet(t, OWNER).action(api.contract_ops.action.prepareExtension, {
+      ...extensionArgs(tracked, entryKind),
+      extendTo: 1_000,
+    });
+    expect(result.status).toBe("prepared");
+    if (result.status !== "prepared") throw new Error("Expected prepared extension");
+
+    const envelope = xdr.TransactionEnvelope.fromXDR(result.unsignedXdr, "base64");
+    expect(envelope.switch().name).toBe("envelopeTypeTx");
+    if (envelope.switch().name !== "envelopeTypeTx") throw new Error("Expected transaction");
+    const tx = envelope.v1().tx();
+    expect(envelope.v1().signatures()).toHaveLength(0);
+    expect(new Transaction(result.unsignedXdr, Networks.TESTNET).source).toBe(OWNER);
+    expect(tx.operations()).toHaveLength(1);
+    expect(tx.operations()[0]?.body().switch().name).toBe("extendFootprintTtl");
+    expect(tx.operations()[0]?.body().extendFootprintTtlOp().extendTo()).toBe(1_000);
+
+    const expectedKey =
+      entryKind === "instance"
+        ? deriveContractInstanceKey(CONTRACT_ID)
+        : deriveContractCodeKey(OBSERVATION.wasmHash);
+    const footprint = tx.ext().sorobanData().resources().footprint();
+    expect(footprint.readOnly()).toHaveLength(1);
+    expect(footprint.readWrite()).toHaveLength(0);
+    expect(footprint.readOnly()[0]?.toXDR("base64")).toBe(expectedKey.toXDR("base64"));
+    expect(new Transaction(result.unsignedXdr, Networks.TESTNET).hash().toString("hex")).toBe(
+      result.preparedHash,
+    );
+    expect(result.review).toMatchObject({
+      network: "testnet",
+      entryKind,
+      extendTo: 1_000,
+      simulationLedger: 206,
+      inclusionFeeStroops: 100,
+      resourceFeeStroops: "12345",
+      totalFeeStroops: 12_445,
+    });
+
+    const saved = await t.run((ctx) => ctx.db.get(result.preparationId));
+    expect(saved).toMatchObject({
+      preparedHash: result.preparedHash,
+      expiresAt: result.expiresAt,
+      intent: {
+        extendTo: 1_000,
+        simulationLedger: 206,
+        inclusionFeeStroops: 100,
+        resourceFeeStroops: "12345",
+        totalFeeStroops: 12_445,
+      },
+    });
+    expect(saved).not.toHaveProperty("unsignedXdr");
+  },
+);
+
+test("preparation rejects invalid lifetimes and simulation failures without storing a record", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(OBSERVATION.observedAt);
+  const t = convexTest(schema, modules);
+  const tracked = await seedExtensionHash(t);
+  const owner = asWallet(t, OWNER);
+  installExtensionSimulationRpc();
+  await expect(
+    owner.action(api.contract_ops.action.prepareExtension, {
+      ...extensionArgs(tracked, "instance"),
+      extendTo: 0,
+    }),
+  ).resolves.toEqual({ status: "invalid_target" });
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+
+  const observation = {
+    ...OBSERVATION,
+    observedLedger: 201,
+    remainingLedgers: 39,
+    observedAt: Date.now(),
+  };
+  setReading({ ok: true, outcome: "success", instance: observation, code: observation });
+  installExtensionSimulationRpc(OWNER, { failSimulation: true });
+  await expect(
+    owner.action(api.contract_ops.action.prepareExtension, {
+      ...extensionArgs(tracked, "instance"),
+      extendTo: 1_000,
+    }),
+  ).resolves.toEqual({ status: "unavailable" });
+  expect(await t.run((ctx) => ctx.db.query("contractOpsExtensionPreparations").collect())).toEqual(
+    [],
+  );
+});
+
+test("preparation denies viewers and a mismatched source before the live RPC read", async () => {
+  const t = convexTest(schema, modules);
+  const tracked = await seedExtensionHash(t);
+  const viewer = Keypair.random().publicKey();
+  await t.run((ctx) =>
+    ctx.db.insert("projectMemberships", {
+      projectId: tracked.projectId,
+      walletAddress: viewer,
+      role: "viewer",
+      addedBy: OWNER,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }),
+  );
+  installExtensionSimulationRpc();
+
+  await expect(
+    asWallet(t, viewer).action(api.contract_ops.action.prepareExtension, {
+      ...extensionArgs(tracked, "instance"),
+      sourceAddress: viewer,
+      extendTo: 1_000,
+    }),
+  ).resolves.toEqual({ status: "unauthorized" });
+  await expect(
+    asWallet(t, OWNER).action(api.contract_ops.action.prepareExtension, {
+      ...extensionArgs(tracked, "instance"),
+      sourceAddress: viewer,
+      extendTo: 1_000,
+    }),
+  ).resolves.toEqual({ status: "unauthorized" });
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+});
+
+test.each(["membership revoked", "Registry link changed"] as const)(
+  "preparation rechecks access after simulation when %s",
+  async (change) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(OBSERVATION.observedAt);
+    const t = convexTest(schema, modules);
+    const tracked = await seedExtensionHash(t);
+    const editor = Keypair.random().publicKey();
+    const membershipId = await t.run((ctx) =>
+      ctx.db.insert("projectMemberships", {
+        projectId: tracked.projectId,
+        walletAddress: editor,
+        role: "editor",
+        addedBy: OWNER,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }),
+    );
+    const observation = {
+      ...OBSERVATION,
+      observedLedger: 201,
+      remainingLedgers: 39,
+      observedAt: Date.now(),
+    };
+    setReading({ ok: true, outcome: "success", instance: observation, code: observation });
+    const rpc = installExtensionSimulationRpc(editor, { holdSimulation: true });
+    const pending = asWallet(t, editor).action(api.contract_ops.action.prepareExtension, {
+      ...extensionArgs(tracked, "instance"),
+      sourceAddress: editor,
+      extendTo: 1_000,
+    });
+    await rpc.simulationStarted;
+    if (change === "membership revoked") {
+      await t.run((ctx) => ctx.db.delete(membershipId));
+    } else {
+      await t.run((ctx) => ctx.db.patch(tracked.projectContractId, { updatedAt: Date.now() + 1 }));
+    }
+    rpc.releaseSimulation();
+
+    await expect(pending).resolves.toEqual({ status: "stale" });
+    expect(
+      await t.run((ctx) => ctx.db.query("contractOpsExtensionPreparations").collect()),
+    ).toEqual([]);
+  },
+);
 
 test.each(["instance", "code"] as const)(
   "stores the verified %s snapshot independently of subsequent checker updates",
@@ -557,6 +865,7 @@ test.each(["instance", "code"] as const)(
       ...snapshot,
       preparedHash: args.preparedHash,
       expiresAt: args.expiresAt,
+      intent: args.intent,
       claimedAt: OBSERVATION.observedAt,
     });
   },
@@ -675,6 +984,8 @@ test("preparation rejects invalid hashes, keys, baseline arithmetic and expiry b
   const { target } = args;
   for (const invalid of [
     { ...args, preparedHash: "invalid" },
+    { ...args, intent: { ...args.intent, extendTo: 40 } },
+    { ...args, intent: { ...args.intent, totalFeeStroops: 100 } },
     { ...args, target: { ...target, entryKind: "code" as const } },
     { ...args, target: { ...target, ledgerKeyXdr: "malformed" } },
     { ...args, target: { ...target, baseline: { ...target.baseline, remainingLedgers: 41 } } },

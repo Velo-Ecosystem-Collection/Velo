@@ -1,5 +1,6 @@
 "use node";
 
+import { simulateTestnetContractOpsExtension } from "@repo/stellar/contract-ops-extension";
 import {
   deriveContractCodeKey,
   deriveContractInstanceKey,
@@ -17,7 +18,7 @@ import { internal } from "../_generated/api";
 import { action, internalAction } from "../_generated/server";
 import { getAuthenticatedIdentity } from "../auth/identity";
 import { isFreshExtensionBaseline, trackerWasmHash } from "./observations";
-import { verifiedExtensionTargetValidator } from "./schema";
+import { extensionTargetValidator, verifiedExtensionTargetValidator } from "./schema";
 
 const actionResultValidator = v.union(
   v.object({ status: v.literal("unauthorized") }),
@@ -84,6 +85,139 @@ const verifyExtensionTargetResultValidator = v.union(
   v.object({ status: v.literal("unsupported") }),
   v.object({ status: v.literal("stale") }),
 );
+
+const extensionPreparationReviewValidator = v.object({
+  network: v.literal("testnet"),
+  contractId: v.string(),
+  entryKind: v.union(v.literal("instance"), v.literal("code")),
+  sourceAddress: v.string(),
+  baseline: verifiedExtensionTargetValidator.fields.baseline,
+  extendTo: v.number(),
+  simulationLedger: v.number(),
+  inclusionFeeStroops: v.number(),
+  resourceFeeStroops: v.string(),
+  totalFeeStroops: v.number(),
+});
+
+const extensionPreparationResultValidator = v.union(
+  v.object({
+    status: v.literal("prepared"),
+    preparationId: v.id("contractOpsExtensionPreparations"),
+    preparedHash: v.string(),
+    expiresAt: v.number(),
+    unsignedXdr: v.string(),
+    review: extensionPreparationReviewValidator,
+  }),
+  v.object({ status: v.literal("unauthorized") }),
+  v.object({ status: v.literal("unavailable") }),
+  v.object({ status: v.literal("unsupported") }),
+  v.object({ status: v.literal("stale") }),
+  v.object({ status: v.literal("invalid_target") }),
+);
+
+type ExtensionPreparationResult = Infer<typeof extensionPreparationResultValidator>;
+
+const extensionPreparationArgsValidator = extensionTargetValidator
+  .pick("projectId", "trackerId", "contractId", "sourceAddress", "network", "entryKind")
+  .extend({
+    expectedWasmHash: v.optional(v.string()),
+    extendTo: v.number(),
+  });
+
+function simulationFailureStatus(reason: string) {
+  if (reason === "invalid_target") return "invalid_target" as const;
+  if (
+    reason === "stale_baseline" ||
+    reason === "target_not_increased" ||
+    reason === "entry_expired" ||
+    reason === "ledger_regression" ||
+    reason === "expired_during_build" ||
+    reason === "expired_during_simulation"
+  ) {
+    return "stale" as const;
+  }
+  return "unavailable" as const;
+}
+
+/** Prepare a validated, expiring Testnet extension for the member's wallet review. */
+export const prepareExtension = action({
+  args: extensionPreparationArgsValidator.fields,
+  returns: extensionPreparationResultValidator,
+  handler: async (ctx, args): Promise<ExtensionPreparationResult> => {
+    if ((await getAuthenticatedIdentity(ctx)) === null) return { status: "unauthorized" };
+    if (!Number.isSafeInteger(args.extendTo) || args.extendTo < 1 || args.extendTo > 0xffff_ffff) {
+      return { status: "invalid_target" };
+    }
+
+    let target:
+      | Infer<typeof verifiedExtensionTargetValidator>
+      | Exclude<VerifyLiveExtensionTargetResult, Infer<typeof verifiedExtensionTargetValidator>>;
+    try {
+      const targetArgs: ExtensionTargetArgs = {
+        projectId: args.projectId,
+        trackerId: args.trackerId,
+        contractId: args.contractId,
+        sourceAddress: args.sourceAddress,
+        network: args.network,
+        entryKind: args.entryKind,
+        expectedWasmHash: args.expectedWasmHash,
+      };
+      target = await ctx.runAction(
+        internal.contract_ops.action.verifyLiveExtensionTarget,
+        targetArgs,
+      );
+    } catch {
+      return { status: "unavailable" };
+    }
+    if (target.status !== "verified") return target;
+
+    let simulation;
+    try {
+      simulation = await simulateTestnetContractOpsExtension(target, args.extendTo, {
+        rpcUrl: process.env.STELLAR_RPC_URL,
+      });
+    } catch {
+      return { status: "unavailable" };
+    }
+    if (!simulation.ok) return { status: simulationFailureStatus(simulation.reason) };
+
+    const intent = {
+      extendTo: simulation.review.extendTo,
+      simulationLedger: simulation.review.simulationLedger,
+      inclusionFeeStroops: simulation.review.inclusionFeeStroops,
+      resourceFeeStroops: simulation.review.resourceFeeStroops,
+      totalFeeStroops: simulation.review.totalFeeStroops,
+    };
+    try {
+      const preparationId = await ctx.runMutation(
+        internal.contract_ops.action_internal.storeExtensionPreparation,
+        {
+          target,
+          preparedHash: simulation.preparedHash,
+          expiresAt: simulation.expiresAt,
+          intent,
+        },
+      );
+      return {
+        status: "prepared",
+        preparationId,
+        preparedHash: simulation.preparedHash,
+        expiresAt: simulation.expiresAt,
+        unsignedXdr: simulation.unsignedXdr,
+        review: simulation.review,
+      };
+    } catch (error) {
+      if (authorizationFailure(error)) return { status: "unauthorized" };
+      if (
+        error instanceof Error &&
+        /target unavailable|invalid extension baseline/.test(error.message)
+      ) {
+        return { status: "stale" };
+      }
+      return { status: "unavailable" };
+    }
+  },
+});
 
 type ExtensionTargetArgs = {
   projectId: Id<"projects">;

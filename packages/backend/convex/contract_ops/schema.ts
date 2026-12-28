@@ -25,10 +25,19 @@ export const verifiedExtensionTargetValidator = extensionTargetValidator.extend(
   status: v.literal("verified"),
 });
 
+export const extensionPreparationIntentValidator = v.object({
+  extendTo: v.number(),
+  simulationLedger: v.number(),
+  inclusionFeeStroops: v.number(),
+  resourceFeeStroops: v.string(),
+  totalFeeStroops: v.number(),
+});
+
 export const contractOpsExtensionPreparations = defineTable(
   extensionTargetValidator.extend({
     preparedHash: v.string(),
     expiresAt: v.number(),
+    intent: v.optional(extensionPreparationIntentValidator),
     claimedAt: v.optional(v.number()),
   }),
 )

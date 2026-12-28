@@ -24,6 +24,7 @@ import {
 import {
   contractOpsAttemptOutcomeValidator,
   contractOpsObservationValidator,
+  extensionPreparationIntentValidator,
   extensionTargetValidator,
   verifiedExtensionTargetValidator,
 } from "./schema";
@@ -294,9 +295,10 @@ export const storeExtensionPreparation = internalMutation({
     target: verifiedExtensionTargetValidator,
     preparedHash: v.string(),
     expiresAt: v.number(),
+    intent: extensionPreparationIntentValidator,
   },
   returns: v.id("contractOpsExtensionPreparations"),
-  handler: async (ctx, { target, preparedHash, expiresAt }) => {
+  handler: async (ctx, { target, preparedHash, expiresAt, intent }) => {
     const current = await requirePreparationTarget(ctx, target);
     const now = Date.now();
     const { baseline } = target;
@@ -306,7 +308,20 @@ export const storeExtensionPreparation = internalMutation({
       baseline.observedLedger < (current.lastGoodCode?.observedLedger ?? 0) ||
       !Number.isSafeInteger(expiresAt) ||
       expiresAt <= now ||
-      expiresAt > baseline.observedAt + CONTRACT_OPS_FRESHNESS_MS
+      expiresAt > baseline.observedAt + CONTRACT_OPS_FRESHNESS_MS ||
+      !Number.isSafeInteger(intent.extendTo) ||
+      intent.extendTo <= baseline.remainingLedgers ||
+      intent.extendTo > 0xffff_ffff ||
+      !Number.isSafeInteger(intent.simulationLedger) ||
+      intent.simulationLedger < baseline.observedLedger ||
+      intent.simulationLedger >= baseline.liveUntilLedgerSeq ||
+      !Number.isSafeInteger(intent.inclusionFeeStroops) ||
+      intent.inclusionFeeStroops < 1 ||
+      !/^[1-9][0-9]{0,18}$/.test(intent.resourceFeeStroops) ||
+      !Number.isSafeInteger(intent.totalFeeStroops) ||
+      intent.totalFeeStroops > 0xffff_ffff ||
+      BigInt(intent.resourceFeeStroops) + BigInt(intent.inclusionFeeStroops) !==
+        BigInt(intent.totalFeeStroops)
     ) {
       throw new Error("Invalid extension baseline or expiry");
     }
@@ -323,6 +338,7 @@ export const storeExtensionPreparation = internalMutation({
       ...snapshot,
       preparedHash: assertValidTransactionHash(preparedHash),
       expiresAt,
+      intent,
     };
     // The Testnet hash is shared across projects. Only an exact unclaimed retry can reuse it.
     const existing = await ctx.db

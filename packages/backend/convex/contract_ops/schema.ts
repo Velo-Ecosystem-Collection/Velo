@@ -43,16 +43,25 @@ export const contractOpsExtensionPreparations = defineTable(
       v.union(
         v.literal("pending"),
         v.literal("duplicate"),
+        v.literal("confirmed"),
+        v.literal("failed"),
         v.literal("rejected"),
         v.literal("unknown"),
         v.literal("not_sent"),
       ),
     ),
     submissionUpdatedAt: v.optional(v.number()),
+    inclusionLedger: v.optional(v.number()),
   }),
 )
   .index("by_prepared_hash", ["preparedHash"])
-  .index("by_project_id_and_tracker_id", ["projectId", "trackerId"]);
+  .index("by_project_id_and_tracker_id", ["projectId", "trackerId"])
+  .index("by_project_tracker_submission_status_and_claimed_at", [
+    "projectId",
+    "trackerId",
+    "submissionStatus",
+    "claimedAt",
+  ]);
 
 export const contractOpsAttemptOutcomeValidator = v.union(
   v.literal("success"),

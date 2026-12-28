@@ -4,6 +4,7 @@ import {
   decodeContractInstanceExecutable,
   deriveContractInstanceKey,
 } from "./contract-ops-ledger-keys.ts";
+import { validateSignedTestnetContractOpsExtension } from "./transaction-envelope.ts";
 
 export const TESTNET_CONTRACT_OPS_RPC_DEFAULT_URL = "https://soroban-testnet.stellar.org";
 export const TESTNET_CONTRACT_OPS_RPC_TIMEOUT_MS = 8_000;
@@ -73,12 +74,24 @@ export type TestnetContractOpsRpcOptions = Readonly<{
 export type TestnetContractOpsSubmissionStatus =
   | "pending"
   | "duplicate"
+  | "confirmed"
+  | "failed"
   | "rejected"
   | "unknown"
   | "not_sent";
 
 export type TestnetContractOpsSubmissionResult = Readonly<{
   status: TestnetContractOpsSubmissionStatus;
+  inclusionLedger?: number;
+}>;
+
+export type TestnetContractOpsTransactionLookup = Readonly<
+  { status: "not_found" | "unknown" } | { status: "confirmed" | "failed"; inclusionLedger: number }
+>;
+
+export type TestnetContractOpsReceiptExpectation = Readonly<{
+  sourceAddress: string;
+  minimumLedger: number;
 }>;
 
 type JsonRpcEnvelope = {
@@ -169,7 +182,11 @@ export async function simulateTestnetContractOpsTransaction(
 export async function submitTestnetContractOpsTransaction(
   signedXdr: string,
   transactionHash: string,
-  options: TestnetContractOpsRpcOptions & Readonly<{ authorizeSend?: () => Promise<boolean> }> = {},
+  options: TestnetContractOpsRpcOptions &
+    Readonly<{
+      authorizeSend?: () => Promise<boolean>;
+      receiptExpectation?: TestnetContractOpsReceiptExpectation;
+    }> = {},
 ): Promise<TestnetContractOpsSubmissionResult> {
   if (
     typeof signedXdr !== "string" ||
@@ -208,46 +225,123 @@ export async function submitTestnetContractOpsTransaction(
     return { ok: false, reason: "rpc_unavailable" };
   });
 
-  if (sendResult.ok) return { status: sendResult.status };
+  if (sendResult.ok) {
+    if (sendResult.status !== "pending" && sendResult.status !== "duplicate") {
+      return { status: sendResult.status };
+    }
+    const receipt = await getTestnetContractOpsTransaction(
+      transactionHash,
+      options.receiptExpectation ?? { sourceAddress: "", minimumLedger: 1 },
+      options,
+    );
+    if (receipt.status === "confirmed" || receipt.status === "failed") return receipt;
+    return { status: sendResult.status };
+  }
   if (sendResult.reason === "wrong_network" || sendResult.reason === "invalid_endpoint") {
     return { status: "unknown" };
   }
 
-  const lookup = await getTestnetContractOpsTransaction(transactionHash, options);
-  if (lookup.status === "SUCCESS") return { status: "pending" };
-  if (lookup.status === "FAILED") return { status: "rejected" };
+  const lookup = await getTestnetContractOpsTransaction(
+    transactionHash,
+    options.receiptExpectation ?? { sourceAddress: "", minimumLedger: 1 },
+    options,
+  );
+  if (lookup.status === "confirmed" || lookup.status === "failed") return lookup;
   return { status: "unknown" };
 }
 
-type TestnetContractOpsTransactionLookup = Readonly<{
-  status: "SUCCESS" | "FAILED" | "NOT_FOUND" | "unknown";
-}>;
-
-async function getTestnetContractOpsTransaction(
+/** Read and validate one saved transaction receipt without submitting the transaction. */
+export async function getTestnetContractOpsTransaction(
   transactionHash: string,
-  options: TestnetContractOpsRpcOptions,
+  expectation: TestnetContractOpsReceiptExpectation,
+  options: TestnetContractOpsRpcOptions = {},
 ): Promise<TestnetContractOpsTransactionLookup> {
+  if (
+    !/^[0-9a-f]{64}$/i.test(transactionHash) ||
+    !Number.isSafeInteger(expectation.minimumLedger) ||
+    expectation.minimumLedger < 1 ||
+    expectation.minimumLedger > 0xffff_ffff
+  ) {
+    return { status: "unknown" };
+  }
   return runTestnetRead(options, async (endpoint, requestFetch, signal) => {
     const response = await rpcRequest(
       endpoint,
       "getTransaction",
-      { hash: transactionHash },
+      { hash: transactionHash, xdrFormat: "base64" },
       requestFetch,
       signal,
     );
-    if (
-      response.status === "ok" &&
-      isRecord(response.value) &&
-      typeof response.value.status === "string" &&
-      typeof response.value.txHash === "string" &&
-      response.value.txHash.toLowerCase() === transactionHash.toLowerCase()
-    ) {
-      if (response.value.status === "SUCCESS") return { ok: true, status: "SUCCESS" as const };
-      if (response.value.status === "FAILED") return { ok: true, status: "FAILED" as const };
-      if (response.value.status === "NOT_FOUND") return { ok: true, status: "NOT_FOUND" as const };
+    if (response.status !== "ok" || !isRecord(response.value)) {
+      return { ok: false, reason: "malformed_response" };
     }
-    return { ok: false, reason: "malformed_response" };
+    const receipt = response.value;
+    if (
+      typeof receipt.txHash !== "string" ||
+      receipt.txHash.toLowerCase() !== transactionHash.toLowerCase() ||
+      !validLedger(receipt.latestLedger) ||
+      !validLedger(receipt.oldestLedger) ||
+      receipt.oldestLedger > receipt.latestLedger
+    ) {
+      return { ok: false, reason: "malformed_response" };
+    }
+    if (receipt.status === "NOT_FOUND") {
+      return receipt.ledger === 0
+        ? { ok: true, status: "not_found" as const }
+        : { ok: false, reason: "malformed_response" };
+    }
+    if (
+      (receipt.status !== "SUCCESS" && receipt.status !== "FAILED") ||
+      !validLedger(receipt.ledger) ||
+      receipt.ledger < receipt.oldestLedger ||
+      receipt.ledger > receipt.latestLedger ||
+      receipt.ledger < expectation.minimumLedger ||
+      receipt.feeBump !== false ||
+      typeof receipt.envelopeXdr !== "string" ||
+      typeof receipt.resultXdr !== "string" ||
+      receipt.resultXdr.length === 0 ||
+      receipt.resultXdr.length > MAX_SIMULATION_TRANSACTION_XDR_LENGTH ||
+      !isCanonicalBase64(receipt.resultXdr)
+    ) {
+      return { ok: false, reason: "malformed_response" };
+    }
+
+    try {
+      validateSignedTestnetContractOpsExtension(receipt.envelopeXdr, {
+        sourceAddress: expectation.sourceAddress,
+        preparedHash: transactionHash,
+      });
+      const result = xdr.TransactionResult.fromXDR(receipt.resultXdr, "base64");
+      const resultStatus = result.result().switch().name;
+      if (
+        (receipt.status === "SUCCESS" && resultStatus !== "txSuccess") ||
+        (receipt.status === "FAILED" && resultStatus !== "txFailed")
+      ) {
+        return { ok: false, reason: "malformed_response" };
+      }
+    } catch {
+      return { ok: false, reason: "malformed_response" };
+    }
+
+    return {
+      ok: true,
+      status: receipt.status === "SUCCESS" ? ("confirmed" as const) : ("failed" as const),
+      inclusionLedger: receipt.ledger,
+    };
   }).then((result) => (result.ok ? result : { status: "unknown" as const }));
+}
+
+function validLedger(value: unknown): value is number {
+  return (
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 0xffff_ffff
+  );
+}
+
+function isCanonicalBase64(value: string): boolean {
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    return false;
+  }
+  return Buffer.from(value, "base64").toString("base64") === value;
 }
 
 /** Discover the executable, then observe the instance and its linked WASM code together. */
@@ -547,7 +641,7 @@ async function rpcRequest(
   params:
     | { keys: readonly string[] }
     | { transaction: string; xdrFormat?: "base64" }
-    | { hash: string }
+    | { hash: string; xdrFormat?: "base64" }
     | undefined,
   requestFetch: typeof globalThis.fetch,
   signal: AbortSignal,

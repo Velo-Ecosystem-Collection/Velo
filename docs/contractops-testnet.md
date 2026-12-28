@@ -16,9 +16,9 @@ ContractOps reads the linked contract’s instance entry, discovers its WASM has
 2. Review the Testnet source wallet, selected entry, live-until and remaining TTL, requested lifetime, simulation ledger, fees, and review expiry.
 3. Select **Sign with wallet** and approve the transaction in the connected classic Testnet wallet.
 4. Review the dialog again, then select **Submit to Testnet** to authorize the one-time network submission.
-5. Save the displayed transaction hash. A pending or unknown outcome remains associated with that hash and cannot be submitted again from the same preparation. Continue with hash-based receipt recovery when sub-sprint 11 is available.
+5. Save the displayed transaction hash. A pending or unknown outcome remains associated with that hash and cannot be submitted again from the same preparation. A pending or duplicate send gets one immediate receipt lookup. To resume an unresolved result, call `contract_ops/action:reconcileExtension` with the project ID and preparation ID while signed in with the original wallet and current owner/editor access.
 
-If the selected entry’s live-until value or WASM executable changes, or the account sequence advances, ContractOps requires a new review. A timeout triggers one bounded lookup by the saved hash. `NOT_FOUND` is unresolved and does not prove the send failed. Sub-sprint 10 does not yet expose the durable receipt projection or post-confirmation TTL verification, which are planned for sub-sprints 11 and 12. This local implementation has deterministic tests; hosted submission and reviewer evidence remain pending.
+If the selected entry’s live-until value or WASM executable changes, or the account sequence advances before submission, ContractOps requires a new review. A timeout triggers one bounded lookup by the saved hash. `NOT_FOUND`, malformed responses, and RPC failures stay unresolved and do not prove the send failed. Receipt recovery remains available after the preparation expires or its tracker or Registry link changes, and it never resends the transaction. A confirmed receipt records its inclusion ledger. The dashboard’s post-confirmation TTL verification and reloadable receipt history are not available yet. This local implementation has deterministic tests; hosted submission and reviewer evidence remain pending.
 
 ## Check TTL from a terminal
 

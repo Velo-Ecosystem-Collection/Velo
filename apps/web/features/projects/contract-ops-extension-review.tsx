@@ -111,6 +111,8 @@ function submissionFailureMessage(status: ExtensionSubmissionResult["status"]): 
       return "Testnet could not verify this transaction. Check its hash before taking another action.";
     case "pending":
     case "duplicate":
+    case "confirmed":
+    case "failed":
     case "rejected":
     case "unknown":
       return "";
@@ -381,6 +383,15 @@ export function ContractOpsExtensionReview({
         setFeedback(
           `Testnet already has this transaction. Check its status by hash ${result.transactionHash}.`,
         );
+      } else if (result.status === "confirmed") {
+        setFeedback(
+          `Testnet confirmed the transaction in ledger ${result.inclusionLedger}. TTL verification is pending. Hash ${result.transactionHash}.`,
+        );
+      } else if (result.status === "failed") {
+        setError(
+          `Testnet included the transaction in ledger ${result.inclusionLedger}, but it failed. Reference hash ${result.transactionHash}.`,
+        );
+        setFeedback("");
       } else if (result.status === "rejected") {
         setError(`Testnet rejected the transaction. Reference hash ${result.transactionHash}.`);
         setFeedback("");

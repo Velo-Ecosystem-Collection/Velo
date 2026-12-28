@@ -9,6 +9,7 @@ import {
   deriveContractInstanceKey,
 } from "@repo/stellar/contract-ops-ledger-keys";
 import {
+  getTestnetContractOpsTransaction,
   readTestnetContractOpsTtl,
   submitTestnetContractOpsTransaction,
 } from "@repo/stellar/contract-ops-rpc";
@@ -60,7 +61,10 @@ type ClaimedTarget = {
 
 function authorizationFailure(error: unknown): boolean {
   return (
-    error instanceof Error && /not authenticated|unauthorized|access required/i.test(error.message)
+    error instanceof Error &&
+    /not authenticated|unauthorized|access required|project is retired|source wallet changed/i.test(
+      error.message,
+    )
   );
 }
 
@@ -139,6 +143,16 @@ const submitExtensionResultValidator = v.union(
   v.object({ status: v.literal("unavailable") }),
   v.object({ status: v.literal("pending"), transactionHash: v.string() }),
   v.object({ status: v.literal("duplicate"), transactionHash: v.string() }),
+  v.object({
+    status: v.literal("confirmed"),
+    transactionHash: v.string(),
+    inclusionLedger: v.number(),
+  }),
+  v.object({
+    status: v.literal("failed"),
+    transactionHash: v.string(),
+    inclusionLedger: v.number(),
+  }),
   v.object({ status: v.literal("rejected"), transactionHash: v.string() }),
   v.object({ status: v.literal("unknown"), transactionHash: v.string() }),
   v.object({ status: v.literal("not_sent"), transactionHash: v.string() }),
@@ -565,9 +579,14 @@ export const refresh = action({
 });
 
 function submissionResponse(
-  status: "pending" | "duplicate" | "rejected" | "unknown" | "not_sent",
+  status: "pending" | "duplicate" | "confirmed" | "failed" | "rejected" | "unknown" | "not_sent",
   transactionHash: string,
+  inclusionLedger?: number,
 ): SubmitExtensionResult {
+  if ((status === "confirmed" || status === "failed") && inclusionLedger !== undefined) {
+    return { status, transactionHash, inclusionLedger };
+  }
+  if (status === "confirmed" || status === "failed") return { status: "unknown", transactionHash };
   return { status, transactionHash };
 }
 
@@ -597,6 +616,7 @@ export const submitExtension = action({
       return submissionResponse(
         preparation.submissionStatus ?? "unknown",
         preparation.preparedHash,
+        preparation.inclusionLedger,
       );
     }
     if (preparation.expiresAt <= Date.now()) return { status: "expired" };
@@ -674,7 +694,11 @@ export const submitExtension = action({
         { projectId: args.projectId, preparationId: args.preparationId },
       );
       if (latest.status !== "authorized") return latest;
-      return submissionResponse(latest.submissionStatus ?? "unknown", latest.preparedHash);
+      return submissionResponse(
+        latest.submissionStatus ?? "unknown",
+        latest.preparedHash,
+        latest.inclusionLedger,
+      );
     }
 
     const submission = await submitTestnetContractOpsTransaction(
@@ -682,6 +706,10 @@ export const submitExtension = action({
       preparation.preparedHash,
       {
         rpcUrl: process.env.STELLAR_RPC_URL,
+        receiptExpectation: {
+          sourceAddress: preparation.sourceAddress,
+          minimumLedger: preparation.intent.simulationLedger,
+        },
         authorizeSend: async () => {
           try {
             const current = await ctx.runQuery(
@@ -743,14 +771,77 @@ export const submitExtension = action({
       const status = await ctx.runMutation(
         internal.contract_ops.action_internal.recordExtensionSubmission,
         {
+          projectId: preparation.projectId,
           preparationId: args.preparationId,
           preparedHash: preparation.preparedHash,
           status: submission.status,
+          ...(submission.inclusionLedger !== undefined
+            ? { inclusionLedger: submission.inclusionLedger }
+            : {}),
         },
       );
-      return submissionResponse(status, preparation.preparedHash);
+      return submissionResponse(status.status, preparation.preparedHash, status.inclusionLedger);
+    } catch (error) {
+      return authorizationFailure(error)
+        ? { status: "unauthorized" }
+        : submissionResponse("unknown", preparation.preparedHash);
+    }
+  },
+});
+
+/** Resume hash-based receipt reconciliation for a claimed extension without another send. */
+export const reconcileExtension = action({
+  args: {
+    projectId: v.id("projects"),
+    preparationId: v.id("contractOpsExtensionPreparations"),
+  },
+  returns: submitExtensionResultValidator,
+  handler: async (ctx, args): Promise<SubmitExtensionResult> => {
+    if ((await getAuthenticatedIdentity(ctx)) === null) return { status: "unauthorized" };
+    let receipt;
+    try {
+      receipt = await ctx.runQuery(internal.contract_ops.action_internal.getExtensionReceipt, args);
     } catch {
-      return submissionResponse("unknown", preparation.preparedHash);
+      return { status: "unavailable" };
+    }
+    if (receipt.status !== "authorized") return receipt;
+
+    const savedStatus = receipt.submissionStatus;
+    if (savedStatus === "confirmed" || savedStatus === "failed") {
+      return submissionResponse(savedStatus, receipt.preparedHash, receipt.inclusionLedger);
+    }
+    if (savedStatus === "rejected" || savedStatus === "not_sent") {
+      return submissionResponse(savedStatus, receipt.preparedHash);
+    }
+
+    const lookup = await getTestnetContractOpsTransaction(
+      receipt.preparedHash,
+      {
+        sourceAddress: receipt.sourceAddress,
+        minimumLedger: receipt.simulationLedger ?? receipt.baselineObservedLedger,
+      },
+      { rpcUrl: process.env.STELLAR_RPC_URL },
+    );
+    if (lookup.status !== "confirmed" && lookup.status !== "failed") {
+      return submissionResponse(savedStatus ?? "unknown", receipt.preparedHash);
+    }
+
+    try {
+      const saved = await ctx.runMutation(
+        internal.contract_ops.action_internal.recordExtensionSubmission,
+        {
+          projectId: args.projectId,
+          preparationId: args.preparationId,
+          preparedHash: receipt.preparedHash,
+          status: lookup.status,
+          inclusionLedger: lookup.inclusionLedger,
+        },
+      );
+      return submissionResponse(saved.status, receipt.preparedHash, saved.inclusionLedger);
+    } catch (error) {
+      return authorizationFailure(error)
+        ? { status: "unauthorized" }
+        : submissionResponse("unknown", receipt.preparedHash);
     }
   },
 });

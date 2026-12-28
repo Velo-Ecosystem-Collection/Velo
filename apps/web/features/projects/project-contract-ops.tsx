@@ -29,6 +29,7 @@ import { Component, type ErrorInfo, type ReactNode, useEffect, useRef, useState 
 import type { Id } from "@repo/backend/convex/_generated/dataModel";
 import type { FunctionReturnType } from "convex/server";
 
+import { ContractOpsExtensionReceipts } from "./contract-ops-extension-receipts";
 import { ContractOpsExtensionReview } from "./contract-ops-extension-review";
 import {
   CONTRACT_OPS_FRESHNESS_MS,
@@ -623,6 +624,12 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
             ContractOps
           </h1>
           <Badge variant="info">Testnet</Badge>
+          <a
+            className="text-sm text-primary underline underline-offset-4"
+            href="#extension-receipts"
+          >
+            Extension receipts
+          </a>
         </div>
         <p className="text-sm text-muted-foreground">
           Tracked contracts for <span className="font-medium text-foreground">{project.name}</span>.
@@ -749,6 +756,10 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
           </CardContent>
         </Card>
       )}
+      <ContractOpsExtensionReceipts
+        projectId={typedProjectId}
+        canRecover={canManage && wallet.identityType === "classic"}
+      />
     </section>
   );
 }

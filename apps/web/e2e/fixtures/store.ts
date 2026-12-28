@@ -758,6 +758,28 @@ export class GasFixtureStore {
         loadMore: (numItems: number) => this.loadMoreContractOps(key, numItems),
       };
     }
+    if (functionName === "contract_ops/query:listExtensionReceiptsByProject") {
+      if (!page) {
+        const initialCallId = this.record("query", functionName, {
+          ...args,
+          paginationOpts: { numItems: initialNumItems, cursor: null, id: this.callId + 1 },
+        });
+        page = {
+          functionName,
+          args,
+          visibleCount: 0,
+          nextCursor: null,
+          initialCallId,
+        };
+        this.pagination.set(key, page);
+      }
+      return {
+        results: [],
+        status: "Exhausted" as const,
+        isLoading: false,
+        loadMore: () => undefined,
+      };
+    }
     if (!page) {
       const initialCallId = this.record("query", functionName, {
         ...args,
@@ -1602,6 +1624,7 @@ export class GasFixtureStore {
       "projects/query:getById",
       "contract_ops/query:getWarningSettings",
       "contract_ops/query:listByProject",
+      "contract_ops/query:listExtensionReceiptsByProject",
       "contract_ops/action:startTracking",
       "contract_ops/action:refresh",
       "contract_ops/action:prepareExtension",

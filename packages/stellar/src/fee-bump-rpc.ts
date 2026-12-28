@@ -440,6 +440,9 @@ function parseSignedFeeBump(
     innerFacts = parseTestnetSorobanTransactionEnvelope(transaction.innerTransaction.toXDR());
   } catch (error) {
     if (error instanceof TestnetTransactionEnvelopeError) {
+      if (error.code === "preparation_mismatch") {
+        return preflightFailure("invalid_request");
+      }
       return preflightFailure(error.code);
     }
     return preflightFailure("invalid_request");

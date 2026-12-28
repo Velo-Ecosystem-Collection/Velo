@@ -17,8 +17,11 @@ import {
   type TestnetContractOpsExtensionTarget,
 } from "./contract-ops-extension.ts";
 import { deriveContractCodeKey, deriveContractInstanceKey } from "./contract-ops-ledger-keys.ts";
+import { keypairForLabel } from "./test-fixtures.ts";
+import { validateSignedTestnetContractOpsExtension } from "./transaction-envelope.ts";
 
-const SOURCE = Keypair.random().publicKey();
+const SOURCE_KEYPAIR = keypairForLabel("contract-ops-extension-source");
+const SOURCE = SOURCE_KEYPAIR.publicKey();
 const CONTRACT_ID = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 const WASM_HASH = "ab".repeat(32);
 const NOW = 1_800_000_000_000;
@@ -432,6 +435,28 @@ test("simulates an instance extension and returns a fee-accurate unsigned review
     INSTANCE_KEY.toXDR("base64"),
   );
   assert.equal(transaction.ext().sorobanData().resources().footprint().readWrite().length, 0);
+});
+
+test("validates wallet-signed simulated envelopes for both selected entry kinds", async () => {
+  for (const entryKind of ["instance", "code"] as const) {
+    const key = entryKind === "instance" ? INSTANCE_KEY : CODE_KEY;
+    const result = await simulateTestnetContractOpsExtension(target(entryKind), 100_001, {
+      fetch: simulationFetch({ transactionDataXdr: simulationData(key).toXDR("base64") }),
+      now: () => NOW,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    if (!result.ok) continue;
+
+    const signedTransaction = new Transaction(result.unsignedXdr, Networks.TESTNET);
+    signedTransaction.sign(SOURCE_KEYPAIR);
+    assert.deepEqual(
+      validateSignedTestnetContractOpsExtension(signedTransaction.toXDR(), {
+        sourceAddress: SOURCE,
+        preparedHash: result.preparedHash,
+      }),
+      { transactionHash: result.preparedHash },
+    );
+  }
 });
 
 test("simulates the verified WASM key and rejects a changed simulation footprint", async () => {

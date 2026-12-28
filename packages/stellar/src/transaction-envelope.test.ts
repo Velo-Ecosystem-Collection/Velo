@@ -6,12 +6,14 @@ import {
   Account,
   Networks,
   Operation,
+  SorobanDataBuilder,
   Transaction,
   TransactionBuilder,
   TimeoutInfinite,
   xdr,
 } from "@stellar/stellar-sdk";
 
+import { deriveContractInstanceKey } from "./contract-ops-ledger-keys.ts";
 import {
   buildGasTestEnvelope,
   GAS_TEST_CONTRACT_ID,
@@ -23,6 +25,7 @@ import {
   TESTNET_TRANSACTION_ENVELOPE_MAX_XDR_BYTES,
   TestnetTransactionEnvelopeError,
   type TestnetTransactionEnvelopeErrorCode,
+  validateSignedTestnetContractOpsExtension,
 } from "./transaction-envelope.ts";
 
 const VALID_TESTNET_XDR = buildGasTestEnvelope({ kind: "valid", maxTime: "1788362232" });
@@ -85,6 +88,52 @@ function signedTransactionWithRawMaxTime(maxTime: string): string {
 
 function signedTransactionWithoutTimeBounds(): string {
   return buildGasTestEnvelope({ maxTime: null });
+}
+
+function signedTtlExtensionXdr(
+  options: {
+    networkPassphrase?: string;
+    operationSource?: string;
+    extendTo?: number;
+    fee?: string;
+    sequence?: string;
+    maxTime?: number;
+    footprintKey?: xdr.LedgerKey;
+    sourceKeypair?: ReturnType<typeof keypairForLabel>;
+    extraSigner?: ReturnType<typeof keypairForLabel>;
+    extraOperation?: xdr.Operation;
+  } = {},
+): string {
+  const sourceKeypair = options.sourceKeypair ?? CONSTRUCTED_SOURCE;
+  const source = sourceKeypair.publicKey();
+  const operation = Operation.extendFootprintTtl({
+    extendTo: options.extendTo ?? 100_100,
+    ...(options.operationSource === undefined ? {} : { source: options.operationSource }),
+  });
+  const builder = new TransactionBuilder(new Account(source, options.sequence ?? "41"), {
+    fee: options.fee ?? "1000",
+    networkPassphrase: options.networkPassphrase ?? Networks.TESTNET,
+  })
+    .setTimebounds(0, options.maxTime ?? 1_900_000_000)
+    .setSorobanData(
+      new SorobanDataBuilder()
+        .setFootprint([options.footprintKey ?? deriveContractInstanceKey(CONTRACT_ID)], [])
+        .build(),
+    )
+    .addOperation(operation);
+  if (options.extraOperation) builder.addOperation(options.extraOperation);
+  const transaction = builder.build();
+  transaction.sign(sourceKeypair);
+  if (options.extraSigner) transaction.sign(options.extraSigner);
+  return transaction.toXDR();
+}
+
+function expectedPreparation(transactionXdr: string) {
+  const transaction = new Transaction(transactionXdr, Networks.TESTNET);
+  return {
+    sourceAddress: transaction.source,
+    preparedHash: transaction.hash().toString("hex"),
+  };
 }
 
 function invokeContractOperation(address: Address): xdr.Operation {
@@ -184,4 +233,170 @@ test("rejects a non-contract host function as unsupported_transaction", () => {
 test("rejects an invokeContract target that is not a contract address", () => {
   const accountTarget = invokeContractOperation(new Address(CONSTRUCTED_SOURCE.publicKey()));
   expectError(signedTransactionXdr(accountTarget), "unsupported_transaction");
+});
+
+test("validates a signed TTL extension against its prepared source and hash", () => {
+  const signedXdr = signedTtlExtensionXdr();
+  const preparation = expectedPreparation(signedXdr);
+
+  assert.deepEqual(validateSignedTestnetContractOpsExtension(signedXdr, preparation), {
+    transactionHash: preparation.preparedHash,
+  });
+});
+
+test("rejects a signed TTL extension whose source, body, or signature differs from preparation", () => {
+  const signedXdr = signedTtlExtensionXdr();
+  const preparation = expectedPreparation(signedXdr);
+  const otherSource = keypairForLabel("contract-ops-extension-other-source");
+
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(signedXdr, {
+        sourceAddress: otherSource.publicKey(),
+        preparedHash: preparation.preparedHash,
+      }),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "preparation_mismatch",
+  );
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(signedXdr, {
+        ...preparation,
+        preparedHash: "00".repeat(32),
+      }),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "preparation_mismatch",
+  );
+
+  for (const changedXdr of [
+    signedTtlExtensionXdr({ fee: "1001" }),
+    signedTtlExtensionXdr({ extendTo: 100_101 }),
+    signedTtlExtensionXdr({ sequence: "42" }),
+    signedTtlExtensionXdr({ maxTime: 1_900_000_001 }),
+    signedTtlExtensionXdr({
+      footprintKey: deriveContractInstanceKey(
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+      ),
+    }),
+    signedTtlExtensionXdr({ sourceKeypair: otherSource }),
+  ]) {
+    assert.throws(
+      () => validateSignedTestnetContractOpsExtension(changedXdr, preparation),
+      (error: unknown) =>
+        error instanceof TestnetTransactionEnvelopeError && error.code === "preparation_mismatch",
+    );
+  }
+
+  const invalidSignatureXdr = tamperedSignatureXdr(signedXdr);
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(invalidSignatureXdr, {
+        ...preparation,
+        preparedHash: new Transaction(invalidSignatureXdr, Networks.TESTNET).hash().toString("hex"),
+      }),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "invalid_signature",
+  );
+});
+
+test("rejects unsupported TTL envelopes and requires one signature from the prepared source", () => {
+  const signedXdr = signedTtlExtensionXdr();
+  const preparation = expectedPreparation(signedXdr);
+  const otherSigner = keypairForLabel("contract-ops-extension-extra-signer");
+
+  const operationSourceXdr = signedTtlExtensionXdr({
+    operationSource: CONSTRUCTED_SOURCE.publicKey(),
+  });
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(
+        operationSourceXdr,
+        expectedPreparation(operationSourceXdr),
+      ),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "unsupported_transaction",
+  );
+  const extraOperationXdr = signedTtlExtensionXdr({
+    extraOperation: Operation.bumpSequence({ bumpTo: "42" }),
+  });
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(
+        extraOperationXdr,
+        expectedPreparation(extraOperationXdr),
+      ),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "unsupported_transaction",
+  );
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(
+        buildGasTestEnvelope({ kind: "fee_bump" }),
+        preparation,
+      ),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "unsupported_transaction",
+  );
+
+  const extraSignatureXdr = signedTtlExtensionXdr({ extraSigner: otherSigner });
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(
+        extraSignatureXdr,
+        expectedPreparation(extraSignatureXdr),
+      ),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "invalid_signature",
+  );
+
+  const publicSignedXdr = signedTtlExtensionXdr({ networkPassphrase: Networks.PUBLIC });
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(
+        publicSignedXdr,
+        expectedPreparation(publicSignedXdr),
+      ),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "wrong_network",
+  );
+
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(signedXdr, {
+        ...preparation,
+        sourceAddress: "bad",
+      }),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "invalid_request",
+  );
+});
+
+test("requires canonical bounded XDR and keeps TTL and invocation envelope rules separate", () => {
+  const signedXdr = signedTtlExtensionXdr();
+  const preparation = expectedPreparation(signedXdr);
+
+  for (const invalidXdr of [
+    ` ${signedXdr}`,
+    `${signedXdr} `,
+    `${signedXdr}=`,
+    "A".repeat(TESTNET_TRANSACTION_ENVELOPE_MAX_XDR_BYTES + 1),
+    "not-an-envelope",
+  ]) {
+    assert.throws(
+      () => validateSignedTestnetContractOpsExtension(invalidXdr, preparation),
+      (error: unknown) =>
+        error instanceof TestnetTransactionEnvelopeError && error.code === "invalid_request",
+    );
+  }
+
+  expectError(signedXdr, "unsupported_transaction");
+  assert.throws(
+    () =>
+      validateSignedTestnetContractOpsExtension(
+        VALID_TESTNET_XDR,
+        expectedPreparation(VALID_TESTNET_XDR),
+      ),
+    (error: unknown) =>
+      error instanceof TestnetTransactionEnvelopeError && error.code === "unsupported_transaction",
+  );
 });

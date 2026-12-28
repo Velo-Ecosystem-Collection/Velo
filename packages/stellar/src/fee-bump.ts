@@ -157,6 +157,7 @@ function checkedMultiply(left: bigint, right: bigint): bigint {
 
 function mapEnvelopeError(error: unknown): never {
   if (error instanceof TestnetTransactionEnvelopeError) {
+    if (error.code === "preparation_mismatch") return reject("invalid_request");
     return reject(error.code);
   }
 

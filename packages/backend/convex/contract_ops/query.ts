@@ -8,9 +8,37 @@ import {
   contractOpsAttemptOutcomeValidator,
   contractOpsObservationValidator,
   contractOpsWarningSettingsValidator,
+  extensionBaselineValidator,
+  extensionPreparationIntentValidator,
+  verifiedExtensionObservationValidator,
 } from "./schema";
 
 const MAX_TRACKERS_PER_PAGE = 100;
+const MAX_EXTENSION_RECEIPTS_PER_PAGE = 100;
+
+const extensionReceiptStatusValidator = v.union(
+  v.literal("pending"),
+  v.literal("duplicate"),
+  v.literal("confirmed"),
+  v.literal("failed"),
+  v.literal("rejected"),
+  v.literal("unknown"),
+  v.literal("not_sent"),
+);
+
+const extensionReceiptProjectionValidator = v.object({
+  preparationId: v.id("contractOpsExtensionPreparations"),
+  trackerId: v.id("contractOpsTrackers"),
+  contractId: v.string(),
+  network: v.literal("testnet"),
+  entryKind: v.union(v.literal("instance"), v.literal("code")),
+  transactionHash: v.string(),
+  status: extensionReceiptStatusValidator,
+  baseline: extensionBaselineValidator,
+  intent: v.optional(extensionPreparationIntentValidator),
+  inclusionLedger: v.optional(v.number()),
+  verifiedObservation: v.optional(verifiedExtensionObservationValidator),
+});
 
 const contractOpsTrackerProjectionValidator = v.object({
   trackerId: v.id("contractOpsTrackers"),
@@ -158,6 +186,57 @@ export const listByProject = query({
           };
         }),
       ),
+    };
+  },
+});
+
+export const listExtensionReceiptsByProject = query({
+  args: {
+    projectId: v.id("projects"),
+    paginationOpts: paginationOptsValidator,
+  },
+  returns: paginationResultValidator(extensionReceiptProjectionValidator),
+  handler: async (ctx, args) => {
+    try {
+      await requireProjectRole(ctx, args.projectId, "viewer");
+    } catch {
+      throw new Error("Project unavailable");
+    }
+
+    const { numItems } = args.paginationOpts;
+    if (!Number.isInteger(numItems) || numItems < 1 || numItems > MAX_EXTENSION_RECEIPTS_PER_PAGE) {
+      throw new Error(`Page size must be between 1 and ${MAX_EXTENSION_RECEIPTS_PER_PAGE}`);
+    }
+
+    const page = await ctx.db
+      .query("contractOpsExtensionPreparations")
+      .withIndex("by_project_id_and_claimed_at", (q) =>
+        q.eq("projectId", args.projectId).gt("claimedAt", undefined),
+      )
+      .order("desc")
+      .paginate(args.paginationOpts);
+
+    return {
+      ...page,
+      page: page.page.map((preparation) => ({
+        preparationId: preparation._id,
+        trackerId: preparation.trackerId,
+        contractId: preparation.contractId,
+        network: preparation.network,
+        entryKind: preparation.entryKind,
+        transactionHash: preparation.preparedHash,
+        status: preparation.submissionStatus ?? "unknown",
+        baseline: preparation.baseline,
+        ...(preparation.intent ? { intent: preparation.intent } : {}),
+        ...((preparation.submissionStatus === "confirmed" ||
+          preparation.submissionStatus === "failed") &&
+        preparation.inclusionLedger !== undefined
+          ? { inclusionLedger: preparation.inclusionLedger }
+          : {}),
+        ...(preparation.submissionStatus === "confirmed" && preparation.verifiedObservation
+          ? { verifiedObservation: preparation.verifiedObservation }
+          : {}),
+      })),
     };
   },
 });

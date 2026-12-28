@@ -12,6 +12,10 @@ export const verifiedExtensionObservationValidator = contractOpsObservationValid
   remainingLedgers: v.number(),
 });
 
+export const extensionBaselineValidator = contractOpsObservationValidator.extend({
+  remainingLedgers: v.number(),
+});
+
 export const extensionTargetValidator = v.object({
   projectId: v.id("projects"),
   trackerId: v.id("contractOpsTrackers"),
@@ -22,7 +26,7 @@ export const extensionTargetValidator = v.object({
   network: v.literal("testnet"),
   entryKind: v.union(v.literal("instance"), v.literal("code")),
   ledgerKeyXdr: v.string(),
-  baseline: contractOpsObservationValidator.extend({ remainingLedgers: v.number() }),
+  baseline: extensionBaselineValidator,
 });
 
 export const verifiedExtensionTargetValidator = extensionTargetValidator.extend({
@@ -61,6 +65,7 @@ export const contractOpsExtensionPreparations = defineTable(
 )
   .index("by_prepared_hash", ["preparedHash"])
   .index("by_project_id_and_tracker_id", ["projectId", "trackerId"])
+  .index("by_project_id_and_claimed_at", ["projectId", "claimedAt"])
   .index("by_project_tracker_submission_status_and_claimed_at", [
     "projectId",
     "trackerId",

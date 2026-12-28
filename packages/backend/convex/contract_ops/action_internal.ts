@@ -1,8 +1,8 @@
-import { assertValidContractId } from "@repo/stellar/validation";
+import { assertValidContractId, assertValidPublicKey } from "@repo/stellar/validation";
 import { v } from "convex/values";
 
 import type { Doc, Id } from "../_generated/dataModel";
-import type { MutationCtx } from "../_generated/server";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
 
 import { internalMutation, internalQuery } from "../_generated/server";
 import { requireProjectRole } from "../playground_projects/helpers";
@@ -52,6 +52,22 @@ const scheduledClaimResultValidator = v.union(
   v.object({ status: v.literal("busy") }),
   v.object({ status: v.literal("not_due") }),
   v.object({ status: v.literal("skipped") }),
+);
+
+const extensionTargetResultValidator = v.union(
+  v.object({
+    status: v.literal("authorized"),
+    projectId: v.id("projects"),
+    trackerId: v.id("contractOpsTrackers"),
+    projectContractId: v.id("projectContracts"),
+    projectContractUpdatedAt: v.number(),
+    contractId: v.string(),
+    sourceAddress: v.string(),
+    network: v.literal("testnet"),
+    entryKind: v.union(v.literal("instance"), v.literal("code")),
+  }),
+  v.object({ status: v.literal("unauthorized") }),
+  v.object({ status: v.literal("unavailable") }),
 );
 
 /** Return the oldest due trackers up to the bounded worker limit. */
@@ -145,6 +161,96 @@ async function findTracker(ctx: MutationCtx, projectId: Id<"projects">, contract
   return trackers[0] ?? null;
 }
 
+async function findActiveTrackedTarget(
+  ctx: QueryCtx | MutationCtx,
+  projectId: Id<"projects">,
+  trackerId: Id<"contractOpsTrackers">,
+) {
+  const tracker = await ctx.db.get(trackerId);
+  if (!tracker || tracker.projectId !== projectId || tracker.network !== "testnet") return null;
+
+  const link = await ctx.db.get("projectContracts", tracker.projectContractId);
+  if (
+    !link ||
+    link.projectId !== projectId ||
+    link.status !== "active" ||
+    link.contractId !== tracker.contractId
+  ) {
+    return null;
+  }
+
+  return { tracker, link };
+}
+
+/** Authorize a classic wallet and identify one active tracked Testnet entry. */
+export const authorizeExtensionTarget = internalQuery({
+  args: {
+    projectId: v.id("projects"),
+    trackerId: v.id("contractOpsTrackers"),
+    contractId: v.string(),
+    sourceAddress: v.string(),
+    network: v.literal("testnet"),
+    entryKind: v.union(v.literal("instance"), v.literal("code")),
+    expectedProjectContractUpdatedAt: v.optional(v.number()),
+  },
+  returns: extensionTargetResultValidator,
+  handler: async (ctx, args) => {
+    let access;
+    try {
+      access = await requireProjectRole(ctx, args.projectId, "editor");
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        /not authenticated|unauthorized|access required|project is retired|invalid stellar account address/i.test(
+          error.message,
+        )
+      ) {
+        return { status: "unauthorized" as const };
+      }
+      return { status: "unavailable" as const };
+    }
+
+    let sourceAddress: string;
+    let contractId: string;
+    try {
+      sourceAddress = assertValidPublicKey(args.sourceAddress);
+      contractId = assertValidContractId(args.contractId);
+    } catch {
+      return { status: "unavailable" as const };
+    }
+    if (sourceAddress !== access.address) return { status: "unauthorized" as const };
+
+    const target = await findActiveTrackedTarget(ctx, args.projectId, args.trackerId);
+    if (
+      !target ||
+      target.tracker.contractId !== contractId ||
+      !Number.isSafeInteger(target.link.updatedAt) ||
+      target.link.updatedAt < 0
+    ) {
+      return { status: "unavailable" as const };
+    }
+    if (
+      args.expectedProjectContractUpdatedAt !== undefined &&
+      (!Number.isSafeInteger(args.expectedProjectContractUpdatedAt) ||
+        args.expectedProjectContractUpdatedAt !== target.link.updatedAt)
+    ) {
+      return { status: "unavailable" as const };
+    }
+
+    return {
+      status: "authorized" as const,
+      projectId: args.projectId,
+      trackerId: target.tracker._id,
+      projectContractId: target.link._id,
+      projectContractUpdatedAt: target.link.updatedAt,
+      contractId,
+      sourceAddress: access.address,
+      network: "testnet" as const,
+      entryKind: args.entryKind,
+    };
+  },
+});
+
 /** Authorize the target and reserve one project-wide Testnet read before RPC. */
 export const claimStart = internalMutation({
   args: { projectId: v.id("projects"), projectContractId: v.id("projectContracts") },
@@ -183,19 +289,9 @@ export const claimRefreshAction = internalMutation({
   returns: claimResultValidator,
   handler: async (ctx, args) => {
     await requireProjectRole(ctx, args.projectId, "editor");
-    const tracker = await ctx.db.get(args.trackerId);
-    if (!tracker || tracker.projectId !== args.projectId) {
-      return { status: "unavailable" as const };
-    }
-    const link = await ctx.db.get(tracker.projectContractId);
-    if (
-      !link ||
-      link.projectId !== args.projectId ||
-      link.status !== "active" ||
-      link.contractId !== tracker.contractId
-    ) {
-      return { status: "unavailable" as const };
-    }
+    const target = await findActiveTrackedTarget(ctx, args.projectId, args.trackerId);
+    if (!target) return { status: "unavailable" as const };
+    const { tracker, link } = target;
     const now = Date.now();
     if (tracker.refreshLease && tracker.refreshLease.expiresAt > now) {
       return { status: "cooldown" as const, retryAfterMs: tracker.refreshLease.expiresAt - now };

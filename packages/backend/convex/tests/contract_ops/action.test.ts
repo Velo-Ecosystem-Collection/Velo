@@ -21,6 +21,7 @@ afterEach(() => vi.useRealTimers());
 const modules = import.meta.glob("../../**/*.ts");
 const OWNER = "GCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVYOJR";
 const CONTRACT_ID = "CC7RENKPGXGF6MMEMGJ4YWUBOBGQYOCGG33PNSONQF56UMMAQ22TWH6R";
+const OTHER_CONTRACT_ID = "CDLZFC3SYJYGW4N2X5Z4LRDNGPFRBRHP5CAUY6TXQLN2PQXXMM7GRR4A";
 const OBSERVATION = {
   liveUntilLedgerSeq: 240,
   observedLedger: 200,
@@ -73,9 +74,306 @@ async function createTarget(t: ReturnType<typeof convexTest>, status = "active" 
   return { projectId, projectContractId };
 }
 
+async function createTrackedTarget(t: ReturnType<typeof convexTest>) {
+  const target = await createTarget(t);
+  const trackerId = await asWallet(t, OWNER).mutation(
+    internal.contract_ops.mutation.startTracking,
+    target,
+  );
+  return { ...target, trackerId };
+}
+
 function setReading(result: TestnetContractOpsTtlResult) {
   vi.mocked(readTestnetContractOpsTtl).mockResolvedValue(result);
 }
+
+test("extension target authorization accepts owners and editors for either entry without a warning", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTrackedTarget(t);
+  const trackerBefore = await t.run((ctx) => ctx.db.get("contractOpsTrackers", target.trackerId));
+  const editor = Keypair.random().publicKey();
+  await t.run((ctx) =>
+    ctx.db.insert("projectMemberships", {
+      projectId: target.projectId,
+      walletAddress: editor,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }),
+  );
+
+  const ownerResult = await asWallet(t, OWNER).query(
+    internal.contract_ops.action_internal.authorizeExtensionTarget,
+    {
+      projectId: target.projectId,
+      trackerId: target.trackerId,
+      contractId: CONTRACT_ID,
+      sourceAddress: OWNER,
+      network: "testnet",
+      entryKind: "instance",
+    },
+  );
+  const editorResult = await asWallet(t, editor).query(
+    internal.contract_ops.action_internal.authorizeExtensionTarget,
+    {
+      projectId: target.projectId,
+      trackerId: target.trackerId,
+      contractId: CONTRACT_ID,
+      sourceAddress: editor,
+      network: "testnet",
+      entryKind: "code",
+    },
+  );
+
+  expect(ownerResult).toEqual({
+    status: "authorized",
+    projectId: target.projectId,
+    trackerId: target.trackerId,
+    projectContractId: target.projectContractId,
+    projectContractUpdatedAt: expect.any(Number),
+    contractId: CONTRACT_ID,
+    sourceAddress: OWNER,
+    network: "testnet",
+    entryKind: "instance",
+  });
+  expect(editorResult).toMatchObject({
+    status: "authorized",
+    projectId: target.projectId,
+    trackerId: target.trackerId,
+    projectContractId: target.projectContractId,
+    contractId: CONTRACT_ID,
+    sourceAddress: editor,
+    network: "testnet",
+    entryKind: "code",
+  });
+  expect(await t.run((ctx) => ctx.db.get("contractOpsTrackers", target.trackerId))).toEqual(
+    trackerBefore,
+  );
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+});
+
+test("extension target authorization denies anonymous, service, viewer, revoked, retired, and contract-account access", async () => {
+  const t = convexTest(schema, modules);
+  const target = await createTrackedTarget(t);
+  const viewer = Keypair.random().publicKey();
+  const editor = Keypair.random().publicKey();
+  const contractAccount = CONTRACT_ID;
+  await t.run(async (ctx) => {
+    await ctx.db.insert("projectMemberships", {
+      projectId: target.projectId,
+      walletAddress: viewer,
+      role: "viewer",
+      addedBy: OWNER,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await ctx.db.insert("projectMemberships", {
+      projectId: target.projectId,
+      walletAddress: editor,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await ctx.db.insert("projectMemberships", {
+      projectId: target.projectId,
+      walletAddress: contractAccount,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+  });
+
+  const args = {
+    projectId: target.projectId,
+    trackerId: target.trackerId,
+    contractId: CONTRACT_ID,
+    sourceAddress: OWNER,
+    network: "testnet" as const,
+    entryKind: "instance" as const,
+  };
+  expect(
+    await t.query(internal.contract_ops.action_internal.authorizeExtensionTarget, args),
+  ).toEqual({ status: "unauthorized" });
+  expect(
+    await t
+      .withIdentity({
+        subject: "velo-wallet-auth-service",
+        issuer: "http://localhost:3000",
+        tokenIdentifier: "http://localhost:3000|velo-wallet-auth-service",
+      })
+      .query(internal.contract_ops.action_internal.authorizeExtensionTarget, args),
+  ).toEqual({ status: "unauthorized" });
+  expect(
+    await asWallet(t, viewer).query(
+      internal.contract_ops.action_internal.authorizeExtensionTarget,
+      args,
+    ),
+  ).toEqual({ status: "unauthorized" });
+  expect(
+    await asWallet(t, editor).query(
+      internal.contract_ops.action_internal.authorizeExtensionTarget,
+      { ...args, sourceAddress: editor },
+    ),
+  ).toMatchObject({ status: "authorized", sourceAddress: editor });
+  await t.run(async (ctx) => {
+    const membership = await ctx.db
+      .query("projectMemberships")
+      .withIndex("by_project_and_wallet_address", (q) =>
+        q.eq("projectId", target.projectId).eq("walletAddress", editor),
+      )
+      .unique();
+    if (membership) await ctx.db.delete(membership._id);
+  });
+  expect(
+    await asWallet(t, editor).query(
+      internal.contract_ops.action_internal.authorizeExtensionTarget,
+      { ...args, sourceAddress: editor },
+    ),
+  ).toEqual({ status: "unauthorized" });
+  expect(
+    await asWallet(t, contractAccount).query(
+      internal.contract_ops.action_internal.authorizeExtensionTarget,
+      args,
+    ),
+  ).toEqual({ status: "unauthorized" });
+
+  await t.run((ctx) => ctx.db.patch(target.projectId, { retiredAt: Date.now() }));
+  expect(
+    await asWallet(t, OWNER).query(
+      internal.contract_ops.action_internal.authorizeExtensionTarget,
+      args,
+    ),
+  ).toEqual({ status: "unauthorized" });
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+});
+
+test("extension target authorization rejects foreign, inactive, changed, and malformed targets", async () => {
+  const t = convexTest(schema, modules);
+  const first = await createTrackedTarget(t);
+  const second = await createTrackedTarget(t);
+  const query = (projectId: Id<"projects">, trackerId: Id<"contractOpsTrackers">) =>
+    asWallet(t, OWNER).query(internal.contract_ops.action_internal.authorizeExtensionTarget, {
+      projectId,
+      trackerId,
+      contractId: CONTRACT_ID,
+      sourceAddress: OWNER,
+      network: "testnet",
+      entryKind: "instance",
+    });
+
+  expect(await query(first.projectId, second.trackerId)).toEqual({ status: "unavailable" });
+  expect(
+    await asWallet(t, OWNER).query(internal.contract_ops.action_internal.authorizeExtensionTarget, {
+      projectId: first.projectId,
+      trackerId: first.trackerId,
+      contractId: "not-a-contract",
+      sourceAddress: OWNER,
+      network: "testnet",
+      entryKind: "instance",
+    }),
+  ).toEqual({ status: "unavailable" });
+  expect(
+    await asWallet(t, OWNER).query(internal.contract_ops.action_internal.authorizeExtensionTarget, {
+      projectId: first.projectId,
+      trackerId: first.trackerId,
+      contractId: OTHER_CONTRACT_ID,
+      sourceAddress: OWNER,
+      network: "testnet",
+      entryKind: "instance",
+    }),
+  ).toEqual({ status: "unavailable" });
+  expect(
+    await asWallet(t, OWNER).query(internal.contract_ops.action_internal.authorizeExtensionTarget, {
+      projectId: first.projectId,
+      trackerId: first.trackerId,
+      contractId: CONTRACT_ID,
+      sourceAddress: "Gbad",
+      network: "testnet",
+      entryKind: "instance",
+    }),
+  ).toEqual({ status: "unavailable" });
+  expect(
+    await asWallet(t, OWNER).query(internal.contract_ops.action_internal.authorizeExtensionTarget, {
+      projectId: first.projectId,
+      trackerId: first.trackerId,
+      contractId: CONTRACT_ID,
+      sourceAddress: Keypair.random().publicKey(),
+      network: "testnet",
+      entryKind: "instance",
+    }),
+  ).toEqual({ status: "unauthorized" });
+
+  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", first.trackerId));
+  const link = await t.run((ctx) => ctx.db.get("projectContracts", first.projectContractId));
+  if (!tracker || !link) throw new Error("Expected test tracker and Registry link");
+  const revision = link.updatedAt;
+  const authorized = await asWallet(t, OWNER).query(
+    internal.contract_ops.action_internal.authorizeExtensionTarget,
+    {
+      projectId: first.projectId,
+      trackerId: first.trackerId,
+      contractId: CONTRACT_ID,
+      sourceAddress: OWNER,
+      network: "testnet",
+      entryKind: "code",
+      expectedProjectContractUpdatedAt: revision,
+    },
+  );
+  expect(authorized.status).toBe("authorized");
+
+  const malformedNetwork = {
+    projectId: first.projectId,
+    trackerId: first.trackerId,
+    contractId: CONTRACT_ID,
+    sourceAddress: OWNER,
+    network: "mainnet",
+    entryKind: "instance",
+  };
+  await expect(
+    asWallet(t, OWNER).query(
+      internal.contract_ops.action_internal.authorizeExtensionTarget,
+      malformedNetwork as never,
+    ),
+  ).rejects.toThrow();
+  const malformedEntryKind = { ...malformedNetwork, network: "testnet", entryKind: "wasm" };
+  await expect(
+    asWallet(t, OWNER).query(
+      internal.contract_ops.action_internal.authorizeExtensionTarget,
+      malformedEntryKind as never,
+    ),
+  ).rejects.toThrow();
+
+  await t.run((ctx) => ctx.db.patch(first.projectContractId, { updatedAt: Number.NaN }));
+  expect(await query(first.projectId, first.trackerId)).toEqual({ status: "unavailable" });
+
+  await t.run((ctx) => ctx.db.patch(first.projectContractId, { updatedAt: revision }));
+  await t.run((ctx) => ctx.db.patch(first.projectContractId, { updatedAt: revision + 1 }));
+  expect(
+    await asWallet(t, OWNER).query(internal.contract_ops.action_internal.authorizeExtensionTarget, {
+      projectId: first.projectId,
+      trackerId: first.trackerId,
+      contractId: CONTRACT_ID,
+      sourceAddress: OWNER,
+      network: "testnet",
+      entryKind: "code",
+      expectedProjectContractUpdatedAt: revision,
+    }),
+  ).toEqual({ status: "unavailable" });
+
+  await t.run((ctx) =>
+    ctx.db.patch(first.projectContractId, { updatedAt: revision, contractId: OTHER_CONTRACT_ID }),
+  );
+  expect(await query(first.projectId, first.trackerId)).toEqual({ status: "unavailable" });
+
+  await t.run((ctx) =>
+    ctx.db.patch(first.projectContractId, { contractId: CONTRACT_ID, status: "stale" }),
+  );
+  expect(await query(first.projectId, first.trackerId)).toEqual({ status: "unavailable" });
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+});
 
 test("tracking seeds paired observations and repeat tracking avoids another RPC", async () => {
   const t = convexTest(schema, modules);

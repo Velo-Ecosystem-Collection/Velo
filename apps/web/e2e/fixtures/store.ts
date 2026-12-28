@@ -1,3 +1,4 @@
+import type { ContractOpsExtensionReceipt } from "@/features/projects/contract-ops-receipt-ui";
 import type {
   GasExecutionDetailSnapshot,
   GasLogSnapshot,
@@ -6,9 +7,13 @@ import type {
   GasRelayerSnapshot,
   GasTelemetrySnapshot,
 } from "@/features/projects/gas-ui";
+import type { api } from "@repo/backend/convex/_generated/api";
+import type { FunctionReturnType } from "convex/server";
 
 export const GAS_E2E_STORAGE_KEY = "velo:e2e:gas-fixture";
 const CONTRACT_OPS_WARNING_SETTINGS_STORAGE_KEY = "velo:e2e:contractops-warning-settings";
+const CONTRACT_OPS_RECEIPTS_STORAGE_KEY = "velo:e2e:contractops-receipts";
+const CONTRACT_OPS_SUBMISSION_COUNT_STORAGE_KEY = "velo:e2e:contractops-submission-count";
 const checkoutFixtureExpiresAt = Date.now() + 30 * 60_000;
 
 export type GasFixtureSession =
@@ -138,6 +143,112 @@ type ContractOpsWarningSettings = Record<
   GasFixtureProjectId,
   { thresholdLedgers: number | null; revision: number }
 >;
+
+type ContractOpsPreparationResult = FunctionReturnType<
+  typeof api.contract_ops.action.prepareExtension
+>;
+type ContractOpsSubmissionResult = FunctionReturnType<
+  typeof api.contract_ops.action.submitExtension
+>;
+type PreparedContractOpsExtension = Extract<ContractOpsPreparationResult, { status: "prepared" }>;
+type ContractOpsReceiptStatus = ContractOpsExtensionReceipt["status"];
+type ContractOpsReceiptRecord = Omit<ContractOpsExtensionReceipt, "preparationId" | "trackerId"> & {
+  projectId: GasFixtureProjectId;
+  preparationId: string;
+  trackerId: string;
+};
+type ContractOpsPreparationContext = {
+  projectId: GasFixtureProjectId;
+  trackerId: string;
+  contractId: string;
+  prepared: PreparedContractOpsExtension;
+};
+
+const contractOpsReceiptStatuses: readonly ContractOpsReceiptStatus[] = [
+  "pending",
+  "duplicate",
+  "confirmed",
+  "failed",
+  "rejected",
+  "unknown",
+  "not_sent",
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isContractOpsObservation(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    Number.isSafeInteger(value.liveUntilLedgerSeq) &&
+    Number.isSafeInteger(value.observedLedger) &&
+    Number.isSafeInteger(value.observedAt) &&
+    Number.isSafeInteger(value.remainingLedgers) &&
+    typeof value.wasmHash === "string"
+  );
+}
+
+function isContractOpsReceiptRecord(value: unknown): value is ContractOpsReceiptRecord {
+  if (!isRecord(value) || !isContractOpsObservation(value.baseline)) return false;
+  if (
+    typeof value.preparationId !== "string" ||
+    typeof value.trackerId !== "string" ||
+    (value.projectId !== "project-gas-owner" && value.projectId !== "project-gas-member") ||
+    typeof value.contractId !== "string" ||
+    value.network !== "testnet" ||
+    (value.entryKind !== "instance" && value.entryKind !== "code") ||
+    typeof value.transactionHash !== "string" ||
+    !contractOpsReceiptStatuses.includes(value.status as ContractOpsReceiptStatus)
+  ) {
+    return false;
+  }
+  if (value.inclusionLedger !== undefined && !Number.isSafeInteger(value.inclusionLedger)) {
+    return false;
+  }
+  if (
+    value.verifiedObservation !== undefined &&
+    !isContractOpsObservation(value.verifiedObservation)
+  ) {
+    return false;
+  }
+  if (value.intent !== undefined) {
+    if (
+      !isRecord(value.intent) ||
+      !Number.isSafeInteger(value.intent.extendTo) ||
+      !Number.isSafeInteger(value.intent.simulationLedger) ||
+      !Number.isSafeInteger(value.intent.inclusionFeeStroops) ||
+      typeof value.intent.resourceFeeStroops !== "string" ||
+      !/^\d+$/.test(value.intent.resourceFeeStroops) ||
+      !Number.isSafeInteger(value.intent.totalFeeStroops)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function readInitialContractOpsReceipts(): ContractOpsReceiptRecord[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const stored: unknown = JSON.parse(
+      window.sessionStorage.getItem(CONTRACT_OPS_RECEIPTS_STORAGE_KEY) ?? "[]",
+    );
+    return Array.isArray(stored) ? stored.filter(isContractOpsReceiptRecord) : [];
+  } catch {
+    return [];
+  }
+}
+
+function readInitialContractOpsSubmissionCount(): number {
+  if (typeof window === "undefined") return 0;
+  try {
+    const stored = Number(window.sessionStorage.getItem(CONTRACT_OPS_SUBMISSION_COUNT_STORAGE_KEY));
+    return Number.isSafeInteger(stored) && stored >= 0 ? stored : 0;
+  } catch {
+    return 0;
+  }
+}
 
 const OWNER_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 const EDITOR_ADDRESS = "GDJI5PQTBNDY3RHOV7WXGOMAL2S54WQRS6ZOKHOE7BNMFO7GCAH7TR5R";
@@ -454,7 +565,7 @@ export class GasFixtureStore {
   private revision = 0;
   private callId = 0;
   private signTransactionCount = 0;
-  private submissionAttemptCount = 0;
+  private submissionAttemptCount = readInitialContractOpsSubmissionCount();
   private deferNextSigningRequest = false;
   private updateVersion = 0;
   private retiredProjectIds = new Set<GasFixtureProjectId>();
@@ -477,6 +588,8 @@ export class GasFixtureStore {
   private existingProjectManualRelayerReady = false;
   private contractOpsLifecycleTrackers: ContractOpsFixtureTracker[] = [];
   private contractOpsRefreshCount = 0;
+  private contractOpsReceipts = readInitialContractOpsReceipts();
+  private contractOpsPreparations = new Map<string, ContractOpsPreparationContext>();
   private contractOpsWarningSettings = readInitialContractOpsWarningSettings();
   private connectionCount = 1;
   private isConnected = this.config.session !== "disconnected";
@@ -522,6 +635,11 @@ export class GasFixtureStore {
     this.isConnected = this.config.session !== "disconnected";
     this.connectionCount = 1;
     this.signTransactionCount = 0;
+    this.submissionAttemptCount = 0;
+    this.contractOpsReceipts = [];
+    this.contractOpsPreparations.clear();
+    window.sessionStorage.removeItem(CONTRACT_OPS_RECEIPTS_STORAGE_KEY);
+    window.sessionStorage.removeItem(CONTRACT_OPS_SUBMISSION_COUNT_STORAGE_KEY);
     this.updateVersion = 0;
     this.retiredProjectIds.clear();
     this.managedPolicyEnabled = this.config.scenario === "managed-allowlist-drift";
@@ -767,17 +885,21 @@ export class GasFixtureStore {
         page = {
           functionName,
           args,
-          visibleCount: 0,
-          nextCursor: null,
+          visibleCount: initialNumItems,
+          nextCursor: `cursor:${initialNumItems}`,
           initialCallId,
         };
         this.pagination.set(key, page);
       }
+      const role = sessions[this.config.session].roleByProject[args.projectId];
+      const rows = role ? this.contractOpsReceiptsFor(args.projectId) : [];
+      const visibleRows = rows.slice(0, page.visibleCount);
       return {
-        results: [],
-        status: "Exhausted" as const,
+        results: visibleRows as unknown as ContractOpsExtensionReceipt[],
+        status:
+          page.visibleCount >= rows.length ? ("Exhausted" as const) : ("CanLoadMore" as const),
         isLoading: false,
-        loadMore: () => undefined,
+        loadMore: (numItems: number) => this.loadMoreContractOpsReceipts(key, numItems),
       };
     }
     if (!page) {
@@ -856,6 +978,24 @@ export class GasFixtureStore {
     this.notify();
   }
 
+  private loadMoreContractOpsReceipts(key: string, numItems: number) {
+    const page = this.pagination.get(key);
+    if (!page) return;
+    const rows = this.contractOpsReceiptsFor(page.args.projectId);
+    const nextVisibleCount = Math.min(page.visibleCount + numItems, rows.length);
+    this.record("query", page.functionName, {
+      ...page.args,
+      paginationOpts: {
+        numItems,
+        cursor: page.nextCursor,
+        id: page.initialCallId,
+      },
+    });
+    page.visibleCount = nextVisibleCount;
+    page.nextCursor = `cursor:${nextVisibleCount}`;
+    this.notify();
+  }
+
   dispatchMutation(functionName: string, args: unknown): Promise<unknown> {
     const callId = this.record("mutation", functionName, args);
     return new Promise((resolve, reject) => {
@@ -874,6 +1014,14 @@ export class GasFixtureStore {
 
   dispatchAction(functionName: string, args: unknown): Promise<unknown> {
     const callId = this.record("action", functionName, args);
+    if (functionName === "contract_ops/action:submitExtension" && isRecord(args)) {
+      const preparationId = args.preparationId;
+      const context =
+        typeof preparationId === "string"
+          ? this.contractOpsPreparations.get(preparationId)
+          : undefined;
+      if (context) this.upsertContractOpsReceipt(this.makeContractOpsReceipt(context, "unknown"));
+    }
     return new Promise((resolve, reject) => {
       this.pending.set(callId, {
         resolve: (value) => {
@@ -906,7 +1054,9 @@ export class GasFixtureStore {
     ) {
       completion?.reject({ data: { code: "daily_cap_below_effective_usage" } });
     } else {
-      completion?.resolve(value ?? this.defaultCompletion(call));
+      const result = value ?? this.defaultCompletion(call);
+      this.applyContractOpsActionResult(call, result);
+      completion?.resolve(result);
     }
     this.retiredCalls.delete(call.id);
     this.notify();
@@ -1254,6 +1404,149 @@ export class GasFixtureStore {
         wasmHash: INNER_HASH,
       },
     }));
+  }
+
+  private contractOpsReceiptsFor(projectId: GasFixtureProjectId): ContractOpsReceiptRecord[] {
+    return this.contractOpsReceipts.filter((receipt) => receipt.projectId === projectId);
+  }
+
+  private rememberContractOpsPreparation(call: GasFixtureCall, result: unknown) {
+    if (call.functionName !== "contract_ops/action:prepareExtension" || !isRecord(call.args))
+      return;
+    if (!isRecord(result) || result.status !== "prepared") return;
+
+    const args = call.args;
+    if (
+      (args.projectId !== "project-gas-owner" && args.projectId !== "project-gas-member") ||
+      typeof args.trackerId !== "string" ||
+      typeof args.contractId !== "string"
+    ) {
+      return;
+    }
+
+    const prepared = result as PreparedContractOpsExtension;
+    this.contractOpsPreparations.set(prepared.preparationId, {
+      projectId: args.projectId,
+      trackerId: args.trackerId,
+      contractId: args.contractId,
+      prepared,
+    });
+  }
+
+  private makeContractOpsReceipt(
+    context: ContractOpsPreparationContext,
+    status: ContractOpsReceiptStatus,
+  ): ContractOpsReceiptRecord {
+    return {
+      projectId: context.projectId,
+      preparationId: context.prepared.preparationId,
+      trackerId: context.trackerId,
+      contractId: context.contractId,
+      network: "testnet",
+      entryKind: context.prepared.review.entryKind,
+      transactionHash: context.prepared.preparedHash,
+      status,
+      baseline: context.prepared.review.baseline,
+      intent: {
+        extendTo: context.prepared.review.extendTo,
+        simulationLedger: context.prepared.review.simulationLedger,
+        inclusionFeeStroops: context.prepared.review.inclusionFeeStroops,
+        resourceFeeStroops: context.prepared.review.resourceFeeStroops,
+        totalFeeStroops: context.prepared.review.totalFeeStroops,
+      },
+    };
+  }
+
+  private upsertContractOpsReceipt(receipt: ContractOpsReceiptRecord) {
+    this.contractOpsReceipts = [
+      receipt,
+      ...this.contractOpsReceipts.filter(
+        (existing) => existing.preparationId !== receipt.preparationId,
+      ),
+    ];
+    try {
+      window.sessionStorage.setItem(
+        CONTRACT_OPS_RECEIPTS_STORAGE_KEY,
+        JSON.stringify(this.contractOpsReceipts),
+      );
+    } catch {
+      // Browser fixture storage is best-effort and contains no signing material.
+    }
+    this.notify();
+  }
+
+  private removeContractOpsReceipt(preparationId: string) {
+    this.contractOpsReceipts = this.contractOpsReceipts.filter(
+      (receipt) => receipt.preparationId !== preparationId,
+    );
+    try {
+      window.sessionStorage.setItem(
+        CONTRACT_OPS_RECEIPTS_STORAGE_KEY,
+        JSON.stringify(this.contractOpsReceipts),
+      );
+    } catch {
+      // Browser fixture storage is best-effort and contains no signing material.
+    }
+    this.notify();
+  }
+
+  private applyContractOpsActionResult(call: GasFixtureCall, result: unknown) {
+    if (call.functionName === "contract_ops/action:prepareExtension") {
+      this.rememberContractOpsPreparation(call, result);
+      return;
+    }
+    if (!isRecord(call.args) || !isRecord(result)) return;
+
+    if (call.functionName === "contract_ops/action:submitExtension") {
+      const preparationId = call.args.preparationId;
+      if (typeof preparationId !== "string") return;
+      if (
+        result.status === "unauthorized" ||
+        result.status === "invalid_envelope" ||
+        result.status === "stale" ||
+        result.status === "expired" ||
+        result.status === "not_sent"
+      ) {
+        if (result.status === "not_sent") {
+          this.updateContractOpsReceiptStatus(preparationId, result as ContractOpsSubmissionResult);
+        } else {
+          this.removeContractOpsReceipt(preparationId);
+        }
+        return;
+      }
+      this.updateContractOpsReceiptStatus(preparationId, result as ContractOpsSubmissionResult);
+      return;
+    }
+
+    if (call.functionName === "contract_ops/action:reconcileExtension") {
+      const preparationId = call.args.preparationId;
+      if (typeof preparationId === "string") {
+        this.updateContractOpsReceiptStatus(preparationId, result as ContractOpsSubmissionResult);
+      }
+    }
+  }
+
+  private updateContractOpsReceiptStatus(
+    preparationId: string,
+    result: ContractOpsSubmissionResult,
+  ) {
+    const current = this.contractOpsReceipts.find(
+      (receipt) => receipt.preparationId === preparationId,
+    );
+    if (!current) return;
+    if (!contractOpsReceiptStatuses.includes(result.status as ContractOpsReceiptStatus)) return;
+    const status = result.status as ContractOpsReceiptStatus;
+    const next: ContractOpsReceiptRecord = {
+      ...current,
+      status,
+      ...(status === "confirmed" || status === "failed"
+        ? { inclusionLedger: "inclusionLedger" in result ? result.inclusionLedger : undefined }
+        : {}),
+      ...(status === "confirmed" && "verifiedObservation" in result && result.verifiedObservation
+        ? { verifiedObservation: result.verifiedObservation }
+        : {}),
+    };
+    this.upsertContractOpsReceipt(next);
   }
 
   private defaultCompletion(call: GasFixtureCall): unknown {
@@ -1614,7 +1907,17 @@ export class GasFixtureStore {
   }
 
   private record(kind: GasFixtureCall["kind"], functionName: string, args: unknown): number {
-    if (functionName.toLowerCase().includes("submit")) this.submissionAttemptCount += 1;
+    if (functionName === "contract_ops/action:submitExtension") {
+      this.submissionAttemptCount += 1;
+      try {
+        window.sessionStorage.setItem(
+          CONTRACT_OPS_SUBMISSION_COUNT_STORAGE_KEY,
+          String(this.submissionAttemptCount),
+        );
+      } catch {
+        // Browser fixture storage is best-effort and contains no signing material.
+      }
+    }
     const supported = new Set([
       "wallet/signTransaction",
       "projects/query:listByOwner",
@@ -1629,6 +1932,7 @@ export class GasFixtureStore {
       "contract_ops/action:refresh",
       "contract_ops/action:prepareExtension",
       "contract_ops/action:submitExtension",
+      "contract_ops/action:reconcileExtension",
       "contract_ops/mutation:stopTracking",
       "contract_ops/mutation:updateWarningSettings",
       "projects/query:listApiKeys",

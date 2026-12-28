@@ -499,6 +499,253 @@ test("live extension verification returns the selected fresh baseline and exact 
   expect(tracker).toEqual(trackerBefore);
 });
 
+async function verifiedPreparation(
+  t: ReturnType<typeof convexTest>,
+  tracked: Awaited<ReturnType<typeof seedExtensionHash>>,
+  entryKind: "instance" | "code" = "instance",
+  sourceAddress = OWNER,
+) {
+  const observation = { ...OBSERVATION, observedAt: Date.now() };
+  setReading({ ok: true, outcome: "success", instance: observation, code: observation });
+  const member = asWallet(t, sourceAddress);
+  const target = await member.action(internal.contract_ops.action.verifyLiveExtensionTarget, {
+    ...extensionArgs(tracked, entryKind),
+    sourceAddress,
+  });
+  if (target.status !== "verified") throw new Error("Expected verified extension target");
+  return { target, preparedHash: "b".repeat(64), expiresAt: Date.now() + 60_000 };
+}
+
+const { storeExtensionPreparation, claimExtensionPreparation } =
+  internal.contract_ops.action_internal;
+
+test.each(["instance", "code"] as const)(
+  "stores the verified %s snapshot independently of subsequent checker updates",
+  async (entryKind) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(OBSERVATION.observedAt);
+    const t = convexTest(schema, modules);
+    const owner = asWallet(t, OWNER);
+    const args = await verifiedPreparation(t, await seedExtensionHash(t), entryKind);
+    const { projectId, trackerId } = args.target;
+    const tracker = await t.run((ctx) => ctx.db.get(trackerId));
+    const preparationId = await owner.mutation(storeExtensionPreparation, args);
+    expect(await t.run((ctx) => ctx.db.get(trackerId))).toEqual(tracker);
+
+    const claim = { projectId, preparationId, preparedHash: args.preparedHash };
+    expect(await owner.mutation(claimExtensionPreparation, claim)).toBe(true);
+    vi.advanceTimersByTime(120_000);
+    const refreshed = {
+      ...STORED_OBSERVATION,
+      observedLedger: 210,
+      liveUntilLedgerSeq: 400,
+      observedAt: Date.now(),
+    };
+    setReading({
+      ok: true,
+      outcome: "success",
+      instance: { ...refreshed, remainingLedgers: 190 },
+      code: { ...refreshed, remainingLedgers: 190 },
+    });
+    await t.action(internal.contract_ops.action.runScheduledChecks, {});
+    expect((await t.run((ctx) => ctx.db.get(trackerId)))?.lastGoodCode).toEqual(refreshed);
+    const saved = await t.run((ctx) => ctx.db.get(preparationId));
+    const { status: _status, ...snapshot } = args.target;
+    expect(saved).toEqual({
+      _id: preparationId,
+      _creationTime: expect.any(Number),
+      ...snapshot,
+      preparedHash: args.preparedHash,
+      expiresAt: args.expiresAt,
+      claimedAt: OBSERVATION.observedAt,
+    });
+  },
+);
+
+test("concurrent preparation retries reuse one record and only one claim succeeds", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const args = await verifiedPreparation(t, await seedExtensionHash(t));
+  const [preparationId, retryId] = await Promise.all([
+    owner.mutation(storeExtensionPreparation, args),
+    owner.mutation(storeExtensionPreparation, {
+      ...args,
+      preparedHash: args.preparedHash.toUpperCase(),
+    }),
+  ]);
+  expect(retryId).toBe(preparationId);
+  await expect(
+    owner.mutation(storeExtensionPreparation, {
+      ...args,
+      expiresAt: args.expiresAt - 1,
+    }),
+  ).rejects.toThrow("Extension preparation unavailable");
+  const claim = {
+    projectId: args.target.projectId,
+    preparationId,
+    preparedHash: args.preparedHash,
+  };
+  const results = await Promise.all([
+    owner.mutation(claimExtensionPreparation, claim),
+    owner.mutation(claimExtensionPreparation, claim),
+  ]);
+  expect(results.filter(Boolean)).toHaveLength(1);
+  expect(await owner.mutation(claimExtensionPreparation, claim)).toBe(false);
+  await expect(owner.mutation(storeExtensionPreparation, args)).rejects.toThrow(
+    "Extension preparation unavailable",
+  );
+});
+
+test("a second project cannot reuse the hash or claim another project's preparation", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const first = await verifiedPreparation(t, await seedExtensionHash(t));
+  const second = await verifiedPreparation(t, await seedExtensionHash(t));
+  const preparationId = await owner.mutation(storeExtensionPreparation, first);
+  await expect(owner.mutation(storeExtensionPreparation, second)).rejects.toThrow(
+    "Extension preparation unavailable",
+  );
+  await expect(
+    owner.mutation(storeExtensionPreparation, {
+      ...first,
+      target: { ...first.target, projectId: second.target.projectId },
+    }),
+  ).rejects.toThrow("Extension target unavailable");
+  const claim = {
+    projectId: first.target.projectId,
+    preparationId,
+    preparedHash: first.preparedHash,
+  };
+  await expect(
+    owner.mutation(claimExtensionPreparation, {
+      ...claim,
+      projectId: second.target.projectId,
+    }),
+  ).rejects.toThrow("Extension preparation unavailable");
+  await expect(
+    owner.mutation(claimExtensionPreparation, {
+      ...claim,
+      preparedHash: "c".repeat(64),
+    }),
+  ).rejects.toThrow("Extension preparation unavailable");
+  expect(await owner.mutation(claimExtensionPreparation, claim)).toBe(true);
+});
+
+test("only the preparing editor can claim while their project access remains active", async () => {
+  const t = convexTest(schema, modules);
+  const editor = Keypair.random().publicKey();
+  const tracked = await seedExtensionHash(t);
+  const membershipId = await t.run((ctx) =>
+    ctx.db.insert("projectMemberships", {
+      projectId: tracked.projectId,
+      walletAddress: editor,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }),
+  );
+  const member = asWallet(t, editor);
+  const owner = asWallet(t, OWNER);
+  const args = await verifiedPreparation(t, tracked, "instance", editor);
+  await expect(t.mutation(storeExtensionPreparation, args)).rejects.toThrow(
+    "Extension target unavailable",
+  );
+  await expect(owner.mutation(storeExtensionPreparation, args)).rejects.toThrow(
+    "Extension target unavailable",
+  );
+  const preparationId = await member.mutation(storeExtensionPreparation, args);
+  const claim = { projectId: tracked.projectId, preparationId, preparedHash: args.preparedHash };
+  await expect(owner.mutation(claimExtensionPreparation, claim)).rejects.toThrow(
+    "Extension target unavailable",
+  );
+  await t.run((ctx) => ctx.db.patch(membershipId, { role: "viewer" }));
+  await expect(member.mutation(claimExtensionPreparation, claim)).rejects.toThrow(
+    "Extension target unavailable",
+  );
+  expect((await t.run((ctx) => ctx.db.get(preparationId)))?.claimedAt).toBeUndefined();
+});
+
+test("preparation rejects invalid hashes, keys, baseline arithmetic and expiry bounds", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(OBSERVATION.observedAt);
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const args = await verifiedPreparation(t, await seedExtensionHash(t));
+  const { target } = args;
+  for (const invalid of [
+    { ...args, preparedHash: "invalid" },
+    { ...args, target: { ...target, entryKind: "code" as const } },
+    { ...args, target: { ...target, ledgerKeyXdr: "malformed" } },
+    { ...args, target: { ...target, baseline: { ...target.baseline, remainingLedgers: 41 } } },
+    {
+      ...args,
+      target: { ...target, baseline: { ...target.baseline, observedAt: Date.now() + 1 } },
+    },
+    { ...args, expiresAt: Date.now() },
+    { ...args, expiresAt: Date.now() + 300_001 },
+    { ...args, expiresAt: Number.NaN },
+  ]) {
+    await expect(owner.mutation(storeExtensionPreparation, invalid)).rejects.toThrow();
+  }
+  await expect(
+    owner.mutation(storeExtensionPreparation, {
+      ...args,
+      target: {
+        ...target,
+        baseline: { ...target.baseline, observedLedger: 199, remainingLedgers: 41 },
+      },
+    }),
+  ).rejects.toThrow("Invalid extension baseline or expiry");
+  const preparationId = await owner.mutation(storeExtensionPreparation, args);
+  vi.setSystemTime(args.expiresAt);
+  await expect(
+    owner.mutation(claimExtensionPreparation, {
+      projectId: target.projectId,
+      preparationId,
+      preparedHash: args.preparedHash,
+    }),
+  ).rejects.toThrow("Extension preparation expired");
+  expect((await t.run((ctx) => ctx.db.get(preparationId)))?.claimedAt).toBeUndefined();
+});
+
+test("storage and claim recheck the Registry revision and tracked executable", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const args = await verifiedPreparation(t, await seedExtensionHash(t), "code");
+  const { projectId, projectContractId, projectContractUpdatedAt, trackerId } = args.target;
+  const preparationId = await owner.mutation(storeExtensionPreparation, args);
+  const claim = { projectId, preparationId, preparedHash: args.preparedHash };
+  await t.run((ctx) =>
+    ctx.db.patch(projectContractId, { updatedAt: projectContractUpdatedAt + 1 }),
+  );
+  await expect(owner.mutation(storeExtensionPreparation, args)).rejects.toThrow(
+    "Extension target unavailable",
+  );
+  await expect(owner.mutation(claimExtensionPreparation, claim)).rejects.toThrow(
+    "Extension target unavailable",
+  );
+  const newer = await verifiedPreparation(t, await seedExtensionHash(t));
+  const updated = { ...newer, preparedHash: "e".repeat(64) };
+  const newId = await owner.mutation(storeExtensionPreparation, updated);
+  await t.run((ctx) =>
+    ctx.db.patch(newer.target.trackerId, {
+      lastGoodInstance: { ...STORED_OBSERVATION, wasmHash: "f".repeat(64), observedLedger: 201 },
+    }),
+  );
+  await expect(owner.mutation(storeExtensionPreparation, updated)).rejects.toThrow(
+    "Extension target unavailable",
+  );
+  await expect(
+    owner.mutation(claimExtensionPreparation, {
+      projectId: newer.target.projectId,
+      preparationId: newId,
+      preparedHash: updated.preparedHash,
+    }),
+  ).rejects.toThrow("Extension target unavailable");
+  expect((await t.run((ctx) => ctx.db.get(trackerId)))?.lastGoodCode).toEqual(STORED_OBSERVATION);
+});
+
 test("live extension verification rejects missing pins, wrong entries, stale reads, and hash changes", async () => {
   const t = convexTest(schema, modules);
   const unseeded = await createTrackedTarget(t);

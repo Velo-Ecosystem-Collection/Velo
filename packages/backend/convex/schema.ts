@@ -31,7 +31,7 @@ import {
   treasuryReceipts,
 } from "./billing/schema";
 import contractEvents from "./contract_events/schema";
-import contractOpsTrackers from "./contract_ops/schema";
+import contractOpsTrackers, { contractOpsExtensionPreparations } from "./contract_ops/schema";
 import feedback from "./feedback/schema";
 import {
   gasDailyAccounting,
@@ -108,6 +108,7 @@ export default defineSchema({
   creditReservations,
   contractEvents,
   contractOpsTrackers,
+  contractOpsExtensionPreparations,
   feedback,
   gasExecutionAttempts,
   gasFaucetRequests,

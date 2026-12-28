@@ -5,7 +5,7 @@ import {
   deriveContractInstanceKey,
 } from "@repo/stellar/contract-ops-ledger-keys";
 import { readTestnetContractOpsTtl } from "@repo/stellar/contract-ops-rpc";
-import { v } from "convex/values";
+import { type Infer, v } from "convex/values";
 
 import type { Id } from "../_generated/dataModel";
 import type {
@@ -16,7 +16,8 @@ import type {
 import { internal } from "../_generated/api";
 import { action, internalAction } from "../_generated/server";
 import { getAuthenticatedIdentity } from "../auth/identity";
-import { CONTRACT_OPS_FRESHNESS_MS } from "./observations";
+import { isFreshExtensionBaseline, trackerWasmHash } from "./observations";
+import { verifiedExtensionTargetValidator } from "./schema";
 
 const actionResultValidator = v.union(
   v.object({ status: v.literal("unauthorized") }),
@@ -76,28 +77,8 @@ async function observe(contractId: string): Promise<TestnetContractOpsTtlResult>
   });
 }
 
-const extensionBaselineValidator = v.object({
-  liveUntilLedgerSeq: v.number(),
-  observedLedger: v.number(),
-  observedAt: v.number(),
-  remainingLedgers: v.number(),
-  wasmHash: v.string(),
-});
-
 const verifyExtensionTargetResultValidator = v.union(
-  v.object({
-    status: v.literal("verified"),
-    projectId: v.id("projects"),
-    trackerId: v.id("contractOpsTrackers"),
-    projectContractId: v.id("projectContracts"),
-    projectContractUpdatedAt: v.number(),
-    contractId: v.string(),
-    sourceAddress: v.string(),
-    network: v.literal("testnet"),
-    entryKind: v.union(v.literal("instance"), v.literal("code")),
-    ledgerKeyXdr: v.string(),
-    baseline: extensionBaselineValidator,
-  }),
+  verifiedExtensionTargetValidator,
   v.object({ status: v.literal("unauthorized") }),
   v.object({ status: v.literal("unavailable") }),
   v.object({ status: v.literal("unsupported") }),
@@ -114,79 +95,7 @@ type ExtensionTargetArgs = {
   expectedWasmHash?: string;
 };
 
-type StoredContractOpsObservation = {
-  liveUntilLedgerSeq: number;
-  observedLedger: number;
-  observedAt: number;
-  wasmHash: string;
-};
-
-type AuthorizedExtensionTarget =
-  | {
-      status: "authorized";
-      projectId: Id<"projects">;
-      trackerId: Id<"contractOpsTrackers">;
-      projectContractId: Id<"projectContracts">;
-      projectContractUpdatedAt: number;
-      contractId: string;
-      lastGoodInstance?: StoredContractOpsObservation;
-      lastGoodCode?: StoredContractOpsObservation;
-      sourceAddress: string;
-      network: "testnet";
-      entryKind: "instance" | "code";
-    }
-  | { status: "unauthorized" }
-  | { status: "unavailable" };
-
-type VerifyLiveExtensionTargetResult =
-  | {
-      status: "verified";
-      projectId: Id<"projects">;
-      trackerId: Id<"contractOpsTrackers">;
-      projectContractId: Id<"projectContracts">;
-      projectContractUpdatedAt: number;
-      contractId: string;
-      sourceAddress: string;
-      network: "testnet";
-      entryKind: "instance" | "code";
-      ledgerKeyXdr: string;
-      baseline: {
-        liveUntilLedgerSeq: number;
-        observedLedger: number;
-        observedAt: number;
-        remainingLedgers: number;
-        wasmHash: string;
-      };
-    }
-  | { status: "unauthorized" | "unavailable" | "unsupported" | "stale" };
-
-function trackerWasmHash(target: {
-  lastGoodInstance?: StoredContractOpsObservation;
-  lastGoodCode?: StoredContractOpsObservation;
-}): string | null {
-  const observations = [target.lastGoodInstance, target.lastGoodCode].filter(
-    (observation): observation is StoredContractOpsObservation => observation !== undefined,
-  );
-  if (observations.length === 0) return null;
-  if (
-    observations.some(
-      (observation) =>
-        !Number.isSafeInteger(observation.observedLedger) ||
-        observation.observedLedger <= 0 ||
-        !/^[0-9a-f]{64}$/.test(observation.wasmHash),
-    )
-  ) {
-    return null;
-  }
-
-  const latestLedger = Math.max(...observations.map((observation) => observation.observedLedger));
-  const latest = observations.filter((observation) => observation.observedLedger === latestLedger);
-  const hashes = new Set(latest.map((observation) => observation.wasmHash));
-  if (hashes.size !== 1) return null;
-
-  const [wasmHash] = hashes;
-  return wasmHash && /^[0-9a-f]{64}$/.test(wasmHash) ? wasmHash : null;
-}
+type VerifyLiveExtensionTargetResult = Infer<typeof verifyExtensionTargetResultValidator>;
 
 function verifiedObservation(
   result: TestnetContractOpsTtlResult,
@@ -205,17 +114,8 @@ function verifiedObservation(
   const observation = entryKind === "instance" ? result.instance : result.code;
   if (
     !observation ||
-    !Number.isSafeInteger(observation.liveUntilLedgerSeq) ||
-    !Number.isSafeInteger(observation.observedLedger) ||
-    !Number.isSafeInteger(observation.observedAt) ||
-    observation.liveUntilLedgerSeq > 0xffff_ffff ||
-    observation.observedLedger <= 0 ||
-    observation.observedAt < 0 ||
-    observation.liveUntilLedgerSeq < observation.observedLedger ||
-    observation.remainingLedgers !== observation.liveUntilLedgerSeq - observation.observedLedger ||
     observation.wasmHash !== wasmHash ||
-    observation.observedAt > now ||
-    now - observation.observedAt >= CONTRACT_OPS_FRESHNESS_MS
+    !isFreshExtensionBaseline(observation, now)
   ) {
     return null;
   }
@@ -243,7 +143,7 @@ export const verifyLiveExtensionTarget = internalAction({
       network: args.network,
       entryKind: args.entryKind,
     };
-    const authorized: AuthorizedExtensionTarget = await ctx.runQuery(
+    const authorized = await ctx.runQuery(
       internal.contract_ops.action_internal.authorizeExtensionTarget,
       targetArgs,
     );
@@ -269,7 +169,7 @@ export const verifyLiveExtensionTarget = internalAction({
       reading = { ok: false, reason: "rpc_unavailable" };
     }
 
-    const current: AuthorizedExtensionTarget = await ctx.runQuery(
+    const current = await ctx.runQuery(
       internal.contract_ops.action_internal.authorizeExtensionTarget,
       {
         ...targetArgs,

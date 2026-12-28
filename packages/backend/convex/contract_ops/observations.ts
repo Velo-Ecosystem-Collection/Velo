@@ -15,6 +15,46 @@ export type ContractOpsObservation = {
   wasmHash: string;
 };
 
+export function trackerWasmHash(target: {
+  lastGoodInstance?: ContractOpsObservation;
+  lastGoodCode?: ContractOpsObservation;
+}): string | null {
+  const { lastGoodInstance: instance, lastGoodCode: code } = target;
+  for (const entry of [instance, code]) {
+    if (
+      entry &&
+      (!Number.isSafeInteger(entry.observedLedger) ||
+        entry.observedLedger <= 0 ||
+        !/^[0-9a-f]{64}$/.test(entry.wasmHash))
+    ) {
+      return null;
+    }
+  }
+  if (!instance) return code?.wasmHash ?? null;
+  if (!code || instance.observedLedger > code.observedLedger) return instance.wasmHash;
+  if (code.observedLedger > instance.observedLedger) return code.wasmHash;
+  return instance.wasmHash === code.wasmHash ? instance.wasmHash : null;
+}
+
+export function isFreshExtensionBaseline(
+  observation: ContractOpsObservation & { remainingLedgers: number },
+  now: number,
+): boolean {
+  const { liveUntilLedgerSeq, observedLedger, observedAt, remainingLedgers } = observation;
+  return (
+    Number.isSafeInteger(liveUntilLedgerSeq) &&
+    Number.isSafeInteger(observedLedger) &&
+    Number.isSafeInteger(observedAt) &&
+    liveUntilLedgerSeq <= 0xffff_ffff &&
+    observedLedger > 0 &&
+    observedAt >= 0 &&
+    liveUntilLedgerSeq >= observedLedger &&
+    remainingLedgers === liveUntilLedgerSeq - observedLedger &&
+    observedAt <= now &&
+    now - observedAt < CONTRACT_OPS_FRESHNESS_MS
+  );
+}
+
 export type ContractOpsWarningSlot = {
   policyRevision: number;
   state: "active" | "suspended" | "resolved";

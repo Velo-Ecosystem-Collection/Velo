@@ -8,6 +8,33 @@ export const contractOpsObservationValidator = v.object({
   wasmHash: v.string(),
 });
 
+export const extensionTargetValidator = v.object({
+  projectId: v.id("projects"),
+  trackerId: v.id("contractOpsTrackers"),
+  projectContractId: v.id("projectContracts"),
+  projectContractUpdatedAt: v.number(),
+  contractId: v.string(),
+  sourceAddress: v.string(),
+  network: v.literal("testnet"),
+  entryKind: v.union(v.literal("instance"), v.literal("code")),
+  ledgerKeyXdr: v.string(),
+  baseline: contractOpsObservationValidator.extend({ remainingLedgers: v.number() }),
+});
+
+export const verifiedExtensionTargetValidator = extensionTargetValidator.extend({
+  status: v.literal("verified"),
+});
+
+export const contractOpsExtensionPreparations = defineTable(
+  extensionTargetValidator.extend({
+    preparedHash: v.string(),
+    expiresAt: v.number(),
+    claimedAt: v.optional(v.number()),
+  }),
+)
+  .index("by_prepared_hash", ["preparedHash"])
+  .index("by_project_id_and_tracker_id", ["projectId", "trackerId"]);
+
 export const contractOpsAttemptOutcomeValidator = v.union(
   v.literal("success"),
   v.literal("instance_only"),

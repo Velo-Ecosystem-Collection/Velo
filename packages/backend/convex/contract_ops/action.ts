@@ -26,7 +26,11 @@ import { internal } from "../_generated/api";
 import { action, internalAction, type ActionCtx } from "../_generated/server";
 import { getAuthenticatedIdentity } from "../auth/identity";
 import { isFreshExtensionBaseline, trackerWasmHash } from "./observations";
-import { extensionTargetValidator, verifiedExtensionTargetValidator } from "./schema";
+import {
+  extensionTargetValidator,
+  verifiedExtensionObservationValidator,
+  verifiedExtensionTargetValidator,
+} from "./schema";
 
 const actionResultValidator = v.union(
   v.object({ status: v.literal("unauthorized") }),
@@ -147,6 +151,7 @@ const submitExtensionResultValidator = v.union(
     status: v.literal("confirmed"),
     transactionHash: v.string(),
     inclusionLedger: v.number(),
+    verifiedObservation: v.optional(verifiedExtensionObservationValidator),
   }),
   v.object({
     status: v.literal("failed"),
@@ -159,6 +164,7 @@ const submitExtensionResultValidator = v.union(
 );
 
 type SubmitExtensionResult = Infer<typeof submitExtensionResultValidator>;
+type VerifiedExtensionObservation = Infer<typeof verifiedExtensionObservationValidator>;
 
 function simulationFailureStatus(reason: string) {
   if (reason === "invalid_target") return "invalid_target" as const;
@@ -582,12 +588,97 @@ function submissionResponse(
   status: "pending" | "duplicate" | "confirmed" | "failed" | "rejected" | "unknown" | "not_sent",
   transactionHash: string,
   inclusionLedger?: number,
+  verifiedTtl?: VerifiedExtensionObservation,
 ): SubmitExtensionResult {
   if ((status === "confirmed" || status === "failed") && inclusionLedger !== undefined) {
-    return { status, transactionHash, inclusionLedger };
+    return {
+      status,
+      transactionHash,
+      inclusionLedger,
+      ...(status === "confirmed" && verifiedTtl ? { verifiedObservation: verifiedTtl } : {}),
+    };
   }
   if (status === "confirmed" || status === "failed") return { status: "unknown", transactionHash };
   return { status, transactionHash };
+}
+
+async function verifyConfirmedExtension(
+  ctx: ActionCtx,
+  projectId: Id<"projects">,
+  preparationId: Id<"contractOpsExtensionPreparations">,
+): Promise<
+  | { status: "verified"; observation: VerifiedExtensionObservation }
+  | { status: "pending" }
+  | { status: "unauthorized" }
+> {
+  let receipt;
+  try {
+    receipt = await ctx.runQuery(internal.contract_ops.action_internal.getExtensionReceipt, {
+      projectId,
+      preparationId,
+    });
+  } catch {
+    return { status: "pending" };
+  }
+  if (receipt.status === "unauthorized") return { status: "unauthorized" };
+  if (
+    receipt.status !== "authorized" ||
+    receipt.submissionStatus !== "confirmed" ||
+    receipt.inclusionLedger === undefined
+  ) {
+    return { status: "pending" };
+  }
+  const expectedKey =
+    receipt.entryKind === "instance"
+      ? deriveContractInstanceKey(receipt.contractId)
+      : deriveContractCodeKey(receipt.baseline.wasmHash);
+  if (receipt.ledgerKeyXdr !== expectedKey.toXDR("base64")) return { status: "pending" };
+
+  let observation = receipt.verifiedObservation;
+  if (!observation) {
+    let reading: TestnetContractOpsTtlResult;
+    try {
+      reading = await readTestnetContractOpsTtl(receipt.contractId, {
+        rpcUrl: process.env.STELLAR_RPC_URL,
+        expectedWasmHash: receipt.baseline.wasmHash,
+      });
+    } catch {
+      return { status: "pending" };
+    }
+    const observed = verifiedObservation(
+      reading,
+      receipt.entryKind,
+      receipt.baseline.wasmHash,
+      Date.now(),
+    );
+    if (
+      !observed ||
+      observed.observedLedger < receipt.inclusionLedger ||
+      observed.liveUntilLedgerSeq <= receipt.baseline.liveUntilLedgerSeq
+    ) {
+      return { status: "pending" };
+    }
+    observation = observed;
+  }
+
+  try {
+    const saved = await ctx.runMutation(
+      internal.contract_ops.action_internal.saveExtensionVerification,
+      {
+        projectId,
+        preparationId,
+        preparedHash: receipt.preparedHash,
+        inclusionLedger: receipt.inclusionLedger,
+        observation,
+      },
+    );
+    if (saved.status === "unauthorized") return { status: "unauthorized" };
+    return saved.status === "saved"
+      ? { status: "verified", observation: saved.observation }
+      : { status: "pending" };
+  } catch (error) {
+    return authorizationFailure(error) ? { status: "unauthorized" } : { status: "pending" };
+  }
 }
 
 /** Validate, claim and submit one wallet-signed extension, with hash-based timeout recovery. */
@@ -613,10 +704,20 @@ export const submitExtension = action({
     if (preparation.status !== "authorized") return preparation;
 
     if (preparation.claimedAt !== undefined) {
-      return submissionResponse(
+      const saved = submissionResponse(
         preparation.submissionStatus ?? "unknown",
         preparation.preparedHash,
         preparation.inclusionLedger,
+        preparation.verifiedObservation,
+      );
+      if (saved.status !== "confirmed" || saved.verifiedObservation) return saved;
+      const verification = await verifyConfirmedExtension(ctx, args.projectId, args.preparationId);
+      if (verification.status === "unauthorized") return { status: "unauthorized" };
+      return submissionResponse(
+        "confirmed",
+        saved.transactionHash,
+        saved.inclusionLedger,
+        verification.status === "verified" ? verification.observation : undefined,
       );
     }
     if (preparation.expiresAt <= Date.now()) return { status: "expired" };
@@ -698,6 +799,7 @@ export const submitExtension = action({
         latest.submissionStatus ?? "unknown",
         latest.preparedHash,
         latest.inclusionLedger,
+        latest.verifiedObservation,
       );
     }
 
@@ -780,7 +882,17 @@ export const submitExtension = action({
             : {}),
         },
       );
-      return submissionResponse(status.status, preparation.preparedHash, status.inclusionLedger);
+      if (status.status !== "confirmed") {
+        return submissionResponse(status.status, preparation.preparedHash, status.inclusionLedger);
+      }
+      const verification = await verifyConfirmedExtension(ctx, args.projectId, args.preparationId);
+      if (verification.status === "unauthorized") return { status: "unauthorized" };
+      return submissionResponse(
+        "confirmed",
+        preparation.preparedHash,
+        status.inclusionLedger,
+        verification.status === "verified" ? verification.observation : undefined,
+      );
     } catch (error) {
       return authorizationFailure(error)
         ? { status: "unauthorized" }
@@ -807,7 +919,17 @@ export const reconcileExtension = action({
     if (receipt.status !== "authorized") return receipt;
 
     const savedStatus = receipt.submissionStatus;
-    if (savedStatus === "confirmed" || savedStatus === "failed") {
+    if (savedStatus === "confirmed") {
+      const verification = await verifyConfirmedExtension(ctx, args.projectId, args.preparationId);
+      if (verification.status === "unauthorized") return { status: "unauthorized" };
+      return submissionResponse(
+        "confirmed",
+        receipt.preparedHash,
+        receipt.inclusionLedger,
+        verification.status === "verified" ? verification.observation : undefined,
+      );
+    }
+    if (savedStatus === "failed") {
       return submissionResponse(savedStatus, receipt.preparedHash, receipt.inclusionLedger);
     }
     if (savedStatus === "rejected" || savedStatus === "not_sent") {
@@ -818,7 +940,7 @@ export const reconcileExtension = action({
       receipt.preparedHash,
       {
         sourceAddress: receipt.sourceAddress,
-        minimumLedger: receipt.simulationLedger ?? receipt.baselineObservedLedger,
+        minimumLedger: receipt.simulationLedger ?? receipt.baseline.observedLedger,
       },
       { rpcUrl: process.env.STELLAR_RPC_URL },
     );
@@ -837,7 +959,17 @@ export const reconcileExtension = action({
           inclusionLedger: lookup.inclusionLedger,
         },
       );
-      return submissionResponse(saved.status, receipt.preparedHash, saved.inclusionLedger);
+      if (saved.status !== "confirmed") {
+        return submissionResponse(saved.status, receipt.preparedHash, saved.inclusionLedger);
+      }
+      const verification = await verifyConfirmedExtension(ctx, args.projectId, args.preparationId);
+      if (verification.status === "unauthorized") return { status: "unauthorized" };
+      return submissionResponse(
+        "confirmed",
+        receipt.preparedHash,
+        saved.inclusionLedger,
+        verification.status === "verified" ? verification.observation : undefined,
+      );
     } catch (error) {
       return authorizationFailure(error)
         ? { status: "unauthorized" }

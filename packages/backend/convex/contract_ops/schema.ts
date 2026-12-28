@@ -8,6 +8,10 @@ export const contractOpsObservationValidator = v.object({
   wasmHash: v.string(),
 });
 
+export const verifiedExtensionObservationValidator = contractOpsObservationValidator.extend({
+  remainingLedgers: v.number(),
+});
+
 export const extensionTargetValidator = v.object({
   projectId: v.id("projects"),
   trackerId: v.id("contractOpsTrackers"),
@@ -52,6 +56,7 @@ export const contractOpsExtensionPreparations = defineTable(
     ),
     submissionUpdatedAt: v.optional(v.number()),
     inclusionLedger: v.optional(v.number()),
+    verifiedObservation: v.optional(verifiedExtensionObservationValidator),
   }),
 )
   .index("by_prepared_hash", ["preparedHash"])

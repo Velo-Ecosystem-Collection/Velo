@@ -728,6 +728,7 @@ const { storeExtensionPreparation, claimExtensionPreparation, recordExtensionSub
 async function preparedSignedExtension(
   t: ReturnType<typeof convexTest>,
   submissionRpcOptions: Parameters<typeof installExtensionSimulationRpc>[1] = {},
+  entryKind: "instance" | "code" = "instance",
 ) {
   const tracked = await seedExtensionHash(t);
   const wallet = Keypair.random();
@@ -754,6 +755,7 @@ async function preparedSignedExtension(
     api.contract_ops.action.prepareExtension,
     {
       ...extensionArgs(tracked, "instance"),
+      entryKind,
       sourceAddress,
       extendTo: 1_000,
     },
@@ -849,6 +851,358 @@ test.each([
     expect(submission.rpc.lookupCount()).toBe(1);
   },
 );
+
+test.each(["instance", "code"] as const)(
+  "saves a confirmed %s TTL increase from a post-inclusion read",
+  async (entryKind) => {
+    const t = convexTest(schema, modules);
+    const submission = await preparedSignedExtension(
+      t,
+      { receiptStatus: "SUCCESS", inclusionLedger: 210 },
+      entryKind,
+    );
+    const before = {
+      ...OBSERVATION,
+      observedLedger: 207,
+      remainingLedgers: OBSERVATION.liveUntilLedgerSeq - 207,
+      observedAt: Date.now(),
+    };
+    const after = {
+      ...OBSERVATION,
+      liveUntilLedgerSeq: 1_250,
+      observedLedger: 210,
+      remainingLedgers: 1_040,
+      observedAt: Date.now(),
+    };
+    const resultFor = (selected: typeof before) => ({
+      ok: true as const,
+      outcome: "success" as const,
+      instance: entryKind === "instance" ? selected : before,
+      code: entryKind === "code" ? selected : before,
+    });
+    vi.mocked(readTestnetContractOpsTtl)
+      .mockResolvedValueOnce(resultFor(before))
+      .mockResolvedValueOnce(resultFor(before))
+      .mockResolvedValueOnce(resultFor(after));
+
+    const member = asWallet(t, submission.sourceAddress);
+    const args = {
+      projectId: submission.tracked.projectId,
+      preparationId: submission.preparation.preparationId,
+      signedXdr: submission.signedXdr,
+    };
+    const result = await member.action(api.contract_ops.action.submitExtension, args);
+    expect(result).toEqual({
+      status: "confirmed",
+      transactionHash: submission.preparation.preparedHash,
+      inclusionLedger: 210,
+      verifiedObservation: after,
+    });
+    expect(await t.run((ctx) => ctx.db.get(submission.preparation.preparationId))).toMatchObject({
+      verifiedObservation: after,
+    });
+    const tracker = await t.run((ctx) => ctx.db.get(submission.tracked.trackerId));
+    expect(
+      entryKind === "instance" ? tracker?.lastGoodInstance : tracker?.lastGoodCode,
+    ).toMatchObject({
+      liveUntilLedgerSeq: after.liveUntilLedgerSeq,
+      observedLedger: after.observedLedger,
+      observedAt: after.observedAt,
+      wasmHash: after.wasmHash,
+    });
+
+    const reads = vi.mocked(readTestnetContractOpsTtl).mock.calls.length;
+    expect(
+      await member.action(api.contract_ops.action.reconcileExtension, {
+        projectId: args.projectId,
+        preparationId: args.preparationId,
+      }),
+    ).toEqual(result);
+    expect(vi.mocked(readTestnetContractOpsTtl).mock.calls).toHaveLength(reads);
+    expect(submission.rpc.sendCount()).toBe(1);
+    expect(submission.rpc.lookupCount()).toBe(1);
+  },
+);
+
+test("keeps confirmation pending for a pre-inclusion TTL read and retries without another receipt lookup", async () => {
+  const t = convexTest(schema, modules);
+  const submission = await preparedSignedExtension(t, {
+    receiptStatus: "SUCCESS",
+    inclusionLedger: 210,
+  });
+  const before = {
+    ...OBSERVATION,
+    observedLedger: 207,
+    remainingLedgers: OBSERVATION.liveUntilLedgerSeq - 207,
+    observedAt: Date.now(),
+  };
+  const tooEarly = {
+    ...OBSERVATION,
+    liveUntilLedgerSeq: 1_250,
+    observedLedger: 209,
+    remainingLedgers: 1_041,
+    observedAt: Date.now(),
+  };
+  const after = { ...tooEarly, observedLedger: 210, remainingLedgers: 1_040 };
+  const resultFor = (instance: typeof before) => ({
+    ok: true as const,
+    outcome: "success" as const,
+    instance,
+    code: before,
+  });
+  vi.mocked(readTestnetContractOpsTtl)
+    .mockResolvedValueOnce(resultFor(before))
+    .mockResolvedValueOnce(resultFor(before))
+    .mockResolvedValueOnce(resultFor(tooEarly));
+
+  const member = asWallet(t, submission.sourceAddress);
+  const args = {
+    projectId: submission.tracked.projectId,
+    preparationId: submission.preparation.preparationId,
+  };
+  expect(
+    await member.action(api.contract_ops.action.submitExtension, {
+      ...args,
+      signedXdr: submission.signedXdr,
+    }),
+  ).toEqual({
+    status: "confirmed",
+    transactionHash: submission.preparation.preparedHash,
+    inclusionLedger: 210,
+  });
+  const confirmedPreparation = await t.run((ctx) =>
+    ctx.db.get(submission.preparation.preparationId),
+  );
+  expect(confirmedPreparation?.submissionStatus).toBe("confirmed");
+  expect(confirmedPreparation?.verifiedObservation).toBeUndefined();
+
+  vi.mocked(readTestnetContractOpsTtl).mockResolvedValueOnce(resultFor(after));
+  expect(await member.action(api.contract_ops.action.reconcileExtension, args)).toEqual({
+    status: "confirmed",
+    transactionHash: submission.preparation.preparedHash,
+    inclusionLedger: 210,
+    verifiedObservation: after,
+  });
+  expect(submission.rpc.sendCount()).toBe(1);
+  expect(submission.rpc.lookupCount()).toBe(1);
+});
+
+test("preserves confirmation during a TTL RPC outage and verifies on reconciliation", async () => {
+  const t = convexTest(schema, modules);
+  const submission = await preparedSignedExtension(t, {
+    receiptStatus: "SUCCESS",
+    inclusionLedger: 210,
+  });
+  const before = {
+    ...OBSERVATION,
+    observedLedger: 207,
+    remainingLedgers: OBSERVATION.liveUntilLedgerSeq - 207,
+    observedAt: Date.now(),
+  };
+  const after = {
+    ...OBSERVATION,
+    liveUntilLedgerSeq: 1_250,
+    observedLedger: 210,
+    remainingLedgers: 1_040,
+    observedAt: Date.now(),
+  };
+  const resultFor = (instance: typeof before) => ({
+    ok: true as const,
+    outcome: "success" as const,
+    instance,
+    code: before,
+  });
+  vi.mocked(readTestnetContractOpsTtl)
+    .mockResolvedValueOnce(resultFor(before))
+    .mockResolvedValueOnce(resultFor(before))
+    .mockResolvedValueOnce({ ok: false, reason: "rpc_unavailable" });
+
+  const member = asWallet(t, submission.sourceAddress);
+  const args = {
+    projectId: submission.tracked.projectId,
+    preparationId: submission.preparation.preparationId,
+  };
+  expect(
+    await member.action(api.contract_ops.action.submitExtension, {
+      ...args,
+      signedXdr: submission.signedXdr,
+    }),
+  ).toEqual({
+    status: "confirmed",
+    transactionHash: submission.preparation.preparedHash,
+    inclusionLedger: 210,
+  });
+
+  vi.mocked(readTestnetContractOpsTtl).mockResolvedValueOnce(resultFor(after));
+  expect(await member.action(api.contract_ops.action.reconcileExtension, args)).toEqual({
+    status: "confirmed",
+    transactionHash: submission.preparation.preparedHash,
+    inclusionLedger: 210,
+    verifiedObservation: after,
+  });
+  expect(submission.rpc.sendCount()).toBe(1);
+  expect(submission.rpc.lookupCount()).toBe(1);
+});
+
+test("stores receipt evidence without overwriting an active checker lease", async () => {
+  const t = convexTest(schema, modules);
+  const submission = await preparedSignedExtension(t, {
+    receiptStatus: "SUCCESS",
+    inclusionLedger: 210,
+  });
+  const lease = {
+    token: "active-checker-lease",
+    source: "scheduled" as const,
+    claimedAt: Date.now(),
+    expiresAt: Date.now() + 20_000,
+    projectContractUpdatedAt: 1,
+  };
+  await t.run((ctx) => ctx.db.patch(submission.tracked.trackerId, { refreshLease: lease }));
+
+  const before = {
+    ...OBSERVATION,
+    observedLedger: 207,
+    remainingLedgers: OBSERVATION.liveUntilLedgerSeq - 207,
+    observedAt: Date.now(),
+  };
+  const after = {
+    ...OBSERVATION,
+    liveUntilLedgerSeq: 1_250,
+    observedLedger: 210,
+    remainingLedgers: 1_040,
+    observedAt: Date.now(),
+  };
+  const resultFor = (instance: typeof before) => ({
+    ok: true as const,
+    outcome: "success" as const,
+    instance,
+    code: before,
+  });
+  vi.mocked(readTestnetContractOpsTtl)
+    .mockResolvedValueOnce(resultFor(before))
+    .mockResolvedValueOnce(resultFor(before))
+    .mockResolvedValueOnce(resultFor(after));
+
+  const result = await asWallet(t, submission.sourceAddress).action(
+    api.contract_ops.action.submitExtension,
+    {
+      projectId: submission.tracked.projectId,
+      preparationId: submission.preparation.preparationId,
+      signedXdr: submission.signedXdr,
+    },
+  );
+  expect(result).toMatchObject({ status: "confirmed", verifiedObservation: after });
+  const tracker = await t.run((ctx) => ctx.db.get(submission.tracked.trackerId));
+  expect(tracker?.lastGoodInstance?.observedLedger).toBe(OBSERVATION.observedLedger);
+  expect(tracker?.refreshLease).toEqual(lease);
+
+  await t.run((ctx) => ctx.db.patch(submission.tracked.trackerId, { refreshLease: undefined }));
+  const readerCalls = vi.mocked(readTestnetContractOpsTtl).mock.calls.length;
+  expect(
+    await asWallet(t, submission.sourceAddress).action(api.contract_ops.action.reconcileExtension, {
+      projectId: submission.tracked.projectId,
+      preparationId: submission.preparation.preparationId,
+    }),
+  ).toMatchObject({ status: "confirmed", verifiedObservation: after });
+  expect(vi.mocked(readTestnetContractOpsTtl).mock.calls).toHaveLength(readerCalls);
+  const recoveredTracker = await t.run((ctx) => ctx.db.get(submission.tracked.trackerId));
+  expect(recoveredTracker?.lastGoodInstance?.observedLedger).toBe(after.observedLedger);
+});
+
+test("reevaluates the selected warning while preserving a still-low result", async () => {
+  const t = convexTest(schema, modules);
+  const submission = await preparedSignedExtension(t, {
+    receiptStatus: "SUCCESS",
+    inclusionLedger: 210,
+  });
+  await asWallet(t, OWNER).mutation(api.contract_ops.mutation.updateWarningSettings, {
+    projectId: submission.tracked.projectId,
+    thresholdLedgers: 2_000,
+  });
+  const before = {
+    ...OBSERVATION,
+    observedLedger: 207,
+    remainingLedgers: OBSERVATION.liveUntilLedgerSeq - 207,
+    observedAt: Date.now(),
+  };
+  const after = {
+    ...OBSERVATION,
+    liveUntilLedgerSeq: 1_250,
+    observedLedger: 210,
+    remainingLedgers: 1_040,
+    observedAt: Date.now(),
+  };
+  const resultFor = (instance: typeof before) => ({
+    ok: true as const,
+    outcome: "success" as const,
+    instance,
+    code: before,
+  });
+  vi.mocked(readTestnetContractOpsTtl)
+    .mockResolvedValueOnce(resultFor(before))
+    .mockResolvedValueOnce(resultFor(before))
+    .mockResolvedValueOnce(resultFor(after));
+
+  await asWallet(t, submission.sourceAddress).action(api.contract_ops.action.submitExtension, {
+    projectId: submission.tracked.projectId,
+    preparationId: submission.preparation.preparationId,
+    signedXdr: submission.signedXdr,
+  });
+  const tracker = await t.run((ctx) => ctx.db.get(submission.tracked.trackerId));
+  expect(tracker?.warningEvaluation?.instance).toMatchObject({
+    policyRevision: 1,
+    state: "active",
+    lastLowAt: expect.any(Number),
+  });
+  expect(tracker?.warningEvaluation?.instance?.lastLowAt).toBeGreaterThanOrEqual(after.observedAt);
+});
+
+test("verifies a saved confirmation after its tracker and Registry link are removed", async () => {
+  const t = convexTest(schema, modules);
+  const submission = await preparedSignedExtension(t, { sendMode: "timeout" });
+  const member = asWallet(t, submission.sourceAddress);
+  const args = {
+    projectId: submission.tracked.projectId,
+    preparationId: submission.preparation.preparationId,
+  };
+  expect(
+    await member.action(api.contract_ops.action.submitExtension, {
+      ...args,
+      signedXdr: submission.signedXdr,
+    }),
+  ).toMatchObject({ status: "unknown" });
+
+  await t.run(async (ctx) => {
+    await ctx.db.delete(submission.tracked.trackerId);
+    await ctx.db.delete(submission.tracked.projectContractId);
+  });
+  const postConfirmation = {
+    ...OBSERVATION,
+    liveUntilLedgerSeq: 1_250,
+    observedLedger: 211,
+    remainingLedgers: 1_039,
+    observedAt: Date.now(),
+  };
+  setReading({ ok: true, outcome: "instance_only", instance: postConfirmation });
+  const receiptRpc = installExtensionSimulationRpc(submission.sourceAddress, {
+    receiptStatus: "SUCCESS",
+    receiptEnvelopeXdr: submission.signedXdr,
+    inclusionLedger: 210,
+    ledgerLatest: 212,
+  });
+
+  expect(await member.action(api.contract_ops.action.reconcileExtension, args)).toEqual({
+    status: "confirmed",
+    transactionHash: submission.preparation.preparedHash,
+    inclusionLedger: 210,
+    verifiedObservation: postConfirmation,
+  });
+  expect(receiptRpc.sendCount()).toBe(0);
+  expect(receiptRpc.lookupCount()).toBe(1);
+  expect(await t.run((ctx) => ctx.db.get(submission.preparation.preparationId))).toMatchObject({
+    verifiedObservation: postConfirmation,
+  });
+});
 
 test("checks a duplicate send by hash and preserves duplicate when the receipt is not found", async () => {
   const t = convexTest(schema, modules);

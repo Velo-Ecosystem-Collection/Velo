@@ -329,9 +329,22 @@ test.describe("ContractOps project route", () => {
     expect(await fixtureCallCount(page, submitExtensionName)).toBe(1);
     await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
       name: submitExtensionName,
-      result: { status: "pending", transactionHash: "c".repeat(64) },
+      result: {
+        status: "confirmed",
+        transactionHash: "c".repeat(64),
+        inclusionLedger: 210,
+        verifiedObservation: {
+          liveUntilLedgerSeq: 1_250,
+          observedLedger: 211,
+          observedAt: Date.now(),
+          remainingLedgers: 1_039,
+          wasmHash: "a".repeat(64),
+        },
+      },
     });
-    await expect(dialog.getByRole("status")).toContainText("Testnet accepted the transaction");
+    await expect(dialog.getByRole("status")).toContainText(
+      "the selected entry's TTL increased to ledger 1250 in observation ledger 211",
+    );
     expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
     const storedValues = await page.evaluate(() =>
       Object.keys(window.localStorage)

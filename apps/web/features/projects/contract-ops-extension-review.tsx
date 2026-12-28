@@ -385,7 +385,9 @@ export function ContractOpsExtensionReview({
         );
       } else if (result.status === "confirmed") {
         setFeedback(
-          `Testnet confirmed the transaction in ledger ${result.inclusionLedger}. TTL verification is pending. Hash ${result.transactionHash}.`,
+          result.verifiedObservation
+            ? `Testnet confirmed the transaction in ledger ${result.inclusionLedger}, and the selected entry's TTL increased to ledger ${result.verifiedObservation.liveUntilLedgerSeq} in observation ledger ${result.verifiedObservation.observedLedger}. Hash ${result.transactionHash}.`
+            : `Testnet confirmed the transaction in ledger ${result.inclusionLedger}. TTL verification is pending. Hash ${result.transactionHash}.`,
         );
       } else if (result.status === "failed") {
         setError(

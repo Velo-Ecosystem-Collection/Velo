@@ -19,6 +19,7 @@ import {
   CONTRACT_OPS_FRESHNESS_MS,
   isFreshExtensionBaseline,
   trackerWasmHash,
+  updateContractOpsWarningEntry,
   updateContractOpsWarningEvaluation,
 } from "./observations";
 import {
@@ -26,6 +27,7 @@ import {
   contractOpsObservationValidator,
   extensionPreparationIntentValidator,
   extensionTargetValidator,
+  verifiedExtensionObservationValidator,
   verifiedExtensionTargetValidator,
 } from "./schema";
 
@@ -449,6 +451,7 @@ const extensionSubmissionResultValidator = v.union(
       ),
     ),
     inclusionLedger: v.optional(v.number()),
+    verifiedObservation: v.optional(verifiedExtensionObservationValidator),
   }),
   v.object({ status: v.literal("unauthorized") }),
   v.object({ status: v.literal("unavailable") }),
@@ -502,6 +505,9 @@ export const getExtensionSubmission = internalQuery({
       ...(preparation.submissionStatus ? { submissionStatus: preparation.submissionStatus } : {}),
       ...(preparation.inclusionLedger !== undefined
         ? { inclusionLedger: preparation.inclusionLedger }
+        : {}),
+      ...(preparation.verifiedObservation
+        ? { verifiedObservation: preparation.verifiedObservation }
         : {}),
     };
   },
@@ -594,9 +600,16 @@ export const recordExtensionSubmission = internalMutation({
 const extensionReceiptResultValidator = v.union(
   v.object({
     status: v.literal("authorized"),
+    projectId: v.id("projects"),
+    trackerId: v.id("contractOpsTrackers"),
+    projectContractId: v.id("projectContracts"),
+    projectContractUpdatedAt: v.number(),
+    contractId: v.string(),
+    entryKind: v.union(v.literal("instance"), v.literal("code")),
+    ledgerKeyXdr: v.string(),
+    baseline: contractOpsObservationValidator.extend({ remainingLedgers: v.number() }),
     preparedHash: v.string(),
     sourceAddress: v.string(),
-    baselineObservedLedger: v.number(),
     simulationLedger: v.optional(v.number()),
     claimedAt: v.number(),
     submissionStatus: v.optional(
@@ -611,6 +624,7 @@ const extensionReceiptResultValidator = v.union(
       ),
     ),
     inclusionLedger: v.optional(v.number()),
+    verifiedObservation: v.optional(verifiedExtensionObservationValidator),
   }),
   v.object({ status: v.literal("unauthorized") }),
   v.object({ status: v.literal("unavailable") }),
@@ -644,16 +658,178 @@ export const getExtensionReceipt = internalQuery({
     if (preparation.claimedAt === undefined) return { status: "unavailable" as const };
     return {
       status: "authorized" as const,
+      projectId: preparation.projectId,
+      trackerId: preparation.trackerId,
+      projectContractId: preparation.projectContractId,
+      projectContractUpdatedAt: preparation.projectContractUpdatedAt,
+      contractId: preparation.contractId,
+      entryKind: preparation.entryKind,
+      ledgerKeyXdr: preparation.ledgerKeyXdr,
+      baseline: preparation.baseline,
       preparedHash: preparation.preparedHash,
       sourceAddress: preparation.sourceAddress,
-      baselineObservedLedger: preparation.baseline.observedLedger,
       ...(preparation.intent ? { simulationLedger: preparation.intent.simulationLedger } : {}),
       claimedAt: preparation.claimedAt,
       ...(preparation.submissionStatus ? { submissionStatus: preparation.submissionStatus } : {}),
       ...(preparation.inclusionLedger !== undefined
         ? { inclusionLedger: preparation.inclusionLedger }
         : {}),
+      ...(preparation.verifiedObservation
+        ? { verifiedObservation: preparation.verifiedObservation }
+        : {}),
     };
+  },
+});
+
+/** Save first valid post-confirmation evidence and update only a still-current tracker. */
+export const saveExtensionVerification = internalMutation({
+  args: {
+    projectId: v.id("projects"),
+    preparationId: v.id("contractOpsExtensionPreparations"),
+    preparedHash: v.string(),
+    inclusionLedger: v.number(),
+    observation: verifiedExtensionObservationValidator,
+  },
+  returns: v.union(
+    v.object({ status: v.literal("saved"), observation: verifiedExtensionObservationValidator }),
+    v.object({ status: v.literal("unauthorized") }),
+    v.object({ status: v.literal("unavailable") }),
+  ),
+  handler: async (ctx, args) => {
+    const preparation = await ctx.db.get(args.preparationId);
+    if (
+      !preparation ||
+      preparation.projectId !== args.projectId ||
+      preparation.preparedHash !== assertValidTransactionHash(args.preparedHash)
+    ) {
+      return { status: "unavailable" as const };
+    }
+    try {
+      await requirePreparationSourceAccess(ctx, args.projectId, preparation.sourceAddress);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        /not authenticated|unauthorized|access required|project is retired|source wallet changed/i.test(
+          error.message,
+        )
+      ) {
+        return { status: "unauthorized" as const };
+      }
+      return { status: "unavailable" as const };
+    }
+    const observation = preparation.verifiedObservation ?? args.observation;
+    if (
+      preparation.submissionStatus !== "confirmed" ||
+      preparation.inclusionLedger !== args.inclusionLedger ||
+      !Number.isSafeInteger(args.inclusionLedger)
+    ) {
+      return { status: "unavailable" as const };
+    }
+    if (
+      !preparation.verifiedObservation &&
+      (!isFreshExtensionBaseline(observation, Date.now()) ||
+        observation.observedLedger < args.inclusionLedger ||
+        observation.liveUntilLedgerSeq <= preparation.baseline.liveUntilLedgerSeq ||
+        observation.wasmHash !== preparation.baseline.wasmHash)
+    ) {
+      return { status: "unavailable" as const };
+    }
+    const expectedKey =
+      preparation.entryKind === "instance"
+        ? deriveContractInstanceKey(preparation.contractId)
+        : deriveContractCodeKey(preparation.baseline.wasmHash);
+    if (preparation.ledgerKeyXdr !== expectedKey.toXDR("base64")) {
+      return { status: "unavailable" as const };
+    }
+
+    if (!preparation.verifiedObservation) {
+      await ctx.db.patch(preparation._id, { verifiedObservation: observation });
+    }
+
+    const tracker = await ctx.db.get("contractOpsTrackers", preparation.trackerId);
+    const project = await ctx.db.get("projects", preparation.projectId);
+    const link = await ctx.db.get("projectContracts", preparation.projectContractId);
+    if (
+      !tracker ||
+      !project ||
+      !link ||
+      tracker.projectId !== preparation.projectId ||
+      tracker.projectContractId !== preparation.projectContractId ||
+      tracker.contractId !== preparation.contractId ||
+      tracker.network !== "testnet" ||
+      link.projectId !== preparation.projectId ||
+      link.status !== "active" ||
+      link.contractId !== preparation.contractId ||
+      link.updatedAt !== preparation.projectContractUpdatedAt ||
+      trackerWasmHash(tracker) !== preparation.baseline.wasmHash ||
+      (tracker.refreshLease && tracker.refreshLease.expiresAt > Date.now())
+    ) {
+      return { status: "saved" as const, observation };
+    }
+    const latestLedger = Math.max(
+      tracker.lastGoodInstance?.observedLedger ?? 0,
+      tracker.lastGoodCode?.observedLedger ?? 0,
+    );
+    if (
+      observation.observedLedger < latestLedger ||
+      !isFreshExtensionBaseline(observation, Date.now())
+    ) {
+      return { status: "saved" as const, observation };
+    }
+
+    const entry = preparation.entryKind;
+    const trackerObservation = {
+      liveUntilLedgerSeq: observation.liveUntilLedgerSeq,
+      observedLedger: observation.observedLedger,
+      observedAt: observation.observedAt,
+      wasmHash: observation.wasmHash,
+    };
+    const instance = entry === "instance" ? trackerObservation : tracker.lastGoodInstance;
+    const code = entry === "code" ? trackerObservation : tracker.lastGoodCode;
+    const policy = project.contractOpsWarningPolicy ?? { thresholdLedgers: null, revision: 0 };
+    const now = Date.now();
+    let instanceWarning = tracker.warningEvaluation?.instance;
+    let codeWarning = tracker.warningEvaluation?.code;
+    if (policy.thresholdLedgers !== null && entry === "instance") {
+      instanceWarning = updateContractOpsWarningEntry(
+        instanceWarning,
+        policy,
+        "instance",
+        instance,
+        "instance_only",
+        now,
+      );
+    }
+    if (policy.thresholdLedgers !== null && entry === "code") {
+      codeWarning = updateContractOpsWarningEntry(
+        codeWarning,
+        policy,
+        "code",
+        code,
+        "code_only",
+        now,
+      );
+    }
+    const warningEvaluation =
+      policy.thresholdLedgers === null
+        ? tracker.warningEvaluation
+        : {
+            policyRevision: policy.revision,
+            ...(instanceWarning ? { instance: instanceWarning } : {}),
+            ...(codeWarning ? { code: codeWarning } : {}),
+          };
+    await ctx.db.patch(tracker._id, {
+      latestAttempt: {
+        outcome: entry === "instance" ? "instance_only" : "code_only",
+        attemptedAt: observation.observedAt,
+      },
+      ...(entry === "instance"
+        ? { lastGoodInstance: trackerObservation }
+        : { lastGoodCode: trackerObservation }),
+      ...(warningEvaluation ? { warningEvaluation } : {}),
+      updatedAt: now,
+    });
+    return { status: "saved" as const, observation };
   },
 });
 

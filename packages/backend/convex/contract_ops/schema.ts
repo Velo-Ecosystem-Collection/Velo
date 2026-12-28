@@ -39,6 +39,16 @@ export const contractOpsExtensionPreparations = defineTable(
     expiresAt: v.number(),
     intent: v.optional(extensionPreparationIntentValidator),
     claimedAt: v.optional(v.number()),
+    submissionStatus: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("duplicate"),
+        v.literal("rejected"),
+        v.literal("unknown"),
+        v.literal("not_sent"),
+      ),
+    ),
+    submissionUpdatedAt: v.optional(v.number()),
   }),
 )
   .index("by_prepared_hash", ["preparedHash"])

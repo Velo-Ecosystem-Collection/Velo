@@ -61,6 +61,7 @@ export type TestnetContractOpsExtensionPreparation = Readonly<{
 
 export type TestnetContractOpsExtensionEnvelopeFacts = Readonly<{
   transactionHash: string;
+  sequence: string;
 }>;
 
 const MAX_SIGNED_INT64 = 2n ** 63n - 1n;
@@ -339,5 +340,5 @@ export function validateSignedTestnetContractOpsExtension(
     return reject("invalid_signature");
   }
 
-  return Object.freeze({ transactionHash: actualHash });
+  return Object.freeze({ transactionHash: actualHash, sequence: parsedEnvelope.sequence });
 }

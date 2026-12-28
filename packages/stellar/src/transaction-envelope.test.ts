@@ -241,6 +241,7 @@ test("validates a signed TTL extension against its prepared source and hash", ()
 
   assert.deepEqual(validateSignedTestnetContractOpsExtension(signedXdr, preparation), {
     transactionHash: preparation.preparedHash,
+    sequence: new Transaction(signedXdr, Networks.TESTNET).sequence,
   });
 });
 

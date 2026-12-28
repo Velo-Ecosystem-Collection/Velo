@@ -70,6 +70,17 @@ export type TestnetContractOpsRpcOptions = Readonly<{
   expectedWasmHash?: string;
 }>;
 
+export type TestnetContractOpsSubmissionStatus =
+  | "pending"
+  | "duplicate"
+  | "rejected"
+  | "unknown"
+  | "not_sent";
+
+export type TestnetContractOpsSubmissionResult = Readonly<{
+  status: TestnetContractOpsSubmissionStatus;
+}>;
+
 type JsonRpcEnvelope = {
   jsonrpc?: unknown;
   id?: unknown;
@@ -152,6 +163,91 @@ export async function simulateTestnetContractOpsTransaction(
       hasRestorePreamble: restorePreamble !== undefined,
     };
   });
+}
+
+/** Submit one signed Testnet transaction and resolve an interrupted send by its known hash. */
+export async function submitTestnetContractOpsTransaction(
+  signedXdr: string,
+  transactionHash: string,
+  options: TestnetContractOpsRpcOptions & Readonly<{ authorizeSend?: () => Promise<boolean> }> = {},
+): Promise<TestnetContractOpsSubmissionResult> {
+  if (
+    typeof signedXdr !== "string" ||
+    signedXdr.length === 0 ||
+    signedXdr.length > MAX_SIMULATION_TRANSACTION_XDR_LENGTH ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(signedXdr) ||
+    !/^[0-9a-f]{64}$/i.test(transactionHash)
+  ) {
+    return { status: "unknown" };
+  }
+
+  const sendResult = await runTestnetRead(options, async (endpoint, requestFetch, signal) => {
+    if (options.authorizeSend && !(await options.authorizeSend().catch(() => false))) {
+      return { ok: true, status: "not_sent" as const };
+    }
+    const response = await rpcRequest(
+      endpoint,
+      "sendTransaction",
+      { transaction: signedXdr },
+      requestFetch,
+      signal,
+    );
+    if (response.status === "error") return { ok: false, reason: response.reason };
+    if (!isRecord(response.value) || typeof response.value.status !== "string") {
+      return { ok: false, reason: "malformed_response" };
+    }
+    if (
+      typeof response.value.hash !== "string" ||
+      response.value.hash.toLowerCase() !== transactionHash.toLowerCase()
+    ) {
+      return { ok: false, reason: "malformed_response" };
+    }
+    if (response.value.status === "PENDING") return { ok: true, status: "pending" as const };
+    if (response.value.status === "DUPLICATE") return { ok: true, status: "duplicate" as const };
+    if (response.value.status === "ERROR") return { ok: true, status: "rejected" as const };
+    return { ok: false, reason: "rpc_unavailable" };
+  });
+
+  if (sendResult.ok) return { status: sendResult.status };
+  if (sendResult.reason === "wrong_network" || sendResult.reason === "invalid_endpoint") {
+    return { status: "unknown" };
+  }
+
+  const lookup = await getTestnetContractOpsTransaction(transactionHash, options);
+  if (lookup.status === "SUCCESS") return { status: "pending" };
+  if (lookup.status === "FAILED") return { status: "rejected" };
+  return { status: "unknown" };
+}
+
+type TestnetContractOpsTransactionLookup = Readonly<{
+  status: "SUCCESS" | "FAILED" | "NOT_FOUND" | "unknown";
+}>;
+
+async function getTestnetContractOpsTransaction(
+  transactionHash: string,
+  options: TestnetContractOpsRpcOptions,
+): Promise<TestnetContractOpsTransactionLookup> {
+  return runTestnetRead(options, async (endpoint, requestFetch, signal) => {
+    const response = await rpcRequest(
+      endpoint,
+      "getTransaction",
+      { hash: transactionHash },
+      requestFetch,
+      signal,
+    );
+    if (
+      response.status === "ok" &&
+      isRecord(response.value) &&
+      typeof response.value.status === "string" &&
+      typeof response.value.txHash === "string" &&
+      response.value.txHash.toLowerCase() === transactionHash.toLowerCase()
+    ) {
+      if (response.value.status === "SUCCESS") return { ok: true, status: "SUCCESS" as const };
+      if (response.value.status === "FAILED") return { ok: true, status: "FAILED" as const };
+      if (response.value.status === "NOT_FOUND") return { ok: true, status: "NOT_FOUND" as const };
+    }
+    return { ok: false, reason: "malformed_response" };
+  }).then((result) => (result.ok ? result : { status: "unknown" as const }));
 }
 
 /** Discover the executable, then observe the instance and its linked WASM code together. */
@@ -442,8 +538,17 @@ async function readLedgerEntries(
 
 async function rpcRequest(
   endpoint: string,
-  method: "getNetwork" | "getLedgerEntries" | "simulateTransaction",
-  params: { keys: readonly string[] } | { transaction: string; xdrFormat: "base64" } | undefined,
+  method:
+    | "getNetwork"
+    | "getLedgerEntries"
+    | "simulateTransaction"
+    | "sendTransaction"
+    | "getTransaction",
+  params:
+    | { keys: readonly string[] }
+    | { transaction: string; xdrFormat?: "base64" }
+    | { hash: string }
+    | undefined,
   requestFetch: typeof globalThis.fetch,
   signal: AbortSignal,
 ): Promise<

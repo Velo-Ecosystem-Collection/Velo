@@ -205,6 +205,49 @@ export async function simulateTestnetContractOpsExtension(
   };
 }
 
+/** Read a classic account's exact sequence through the bounded Testnet ledger reader. */
+export async function readTestnetContractOpsAccountSequence(
+  sourceAddress: string,
+  options: TestnetContractOpsExtensionOptions = {},
+): Promise<
+  | Readonly<{ ok: true; latestLedger: number; sequence: string }>
+  | Readonly<{ ok: false; reason: TestnetContractOpsExtensionFailureReason }>
+> {
+  let accountKey: xdr.LedgerKey;
+  try {
+    const canonicalAddress = assertValidPublicKey(sourceAddress);
+    accountKey = xdr.LedgerKey.account(
+      new xdr.LedgerKeyAccount({
+        accountId: Keypair.fromPublicKey(canonicalAddress).xdrAccountId(),
+      }),
+    );
+  } catch {
+    return { ok: false, reason: "invalid_target" };
+  }
+
+  const ledger = await readTestnetContractOpsLedgerEntries([accountKey], options);
+  if (!ledger.ok) return { ok: false, reason: ledger.reason };
+  const accountRow = findUniqueEntry(ledger.entries, accountKey.toXDR("base64"));
+  if (!accountRow) return { ok: false, reason: "account_unavailable" };
+
+  try {
+    const account = xdr.LedgerEntryData.fromXDR(accountRow.xdr, "base64");
+    if (
+      account.switch().name !== "account" ||
+      account.account().accountId().toXDR("hex") !== accountKey.account().accountId().toXDR("hex")
+    ) {
+      return { ok: false, reason: "account_unavailable" };
+    }
+    const sequence = account.account().seqNum().toString();
+    if (!/^(?:0|[1-9][0-9]*)$/.test(sequence) || BigInt(sequence) >= MAX_INT64) {
+      return { ok: false, reason: "invalid_sequence" };
+    }
+    return { ok: true, latestLedger: ledger.latestLedger, sequence };
+  } catch {
+    return { ok: false, reason: "account_unavailable" };
+  }
+}
+
 async function buildValidatedTestnetContractOpsExtension(
   target: TestnetContractOpsExtensionTarget,
   extendTo: number,

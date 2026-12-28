@@ -6,6 +6,7 @@ const FIXTURE_STORAGE_KEY = "velo:e2e:gas-fixture";
 const ownerProjectUrl = "/projects/project-gas-owner/contractops";
 const memberProjectUrl = "/projects/project-gas-member/contractops";
 const prepareExtensionName = "contract_ops/action:prepareExtension";
+const submitExtensionName = "contract_ops/action:submitExtension";
 const contractId = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 const wasmHash = "a".repeat(64);
 const ownerAddress = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
@@ -298,9 +299,7 @@ test.describe("ContractOps project route", () => {
     expect(await page.evaluate(() => window.__veloGasE2E?.getSignTransactionCount())).toBe(0);
   });
 
-  test("requires explicit wallet approval for an instance extension and keeps the signed XDR in memory", async ({
-    page,
-  }) => {
+  test("requires explicit signing and submission for an instance extension", async ({ page }) => {
     await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
     await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
 
@@ -319,8 +318,21 @@ test.describe("ContractOps project route", () => {
     await expect(dialog.getByRole("status")).toContainText(
       "Wallet signature received. Transaction has not been submitted.",
     );
-    await expect(dialog.getByRole("button", { name: "Sign with wallet" })).toHaveCount(0);
-    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+    await expect(dialog.getByRole("button", { name: "Submit to Testnet" })).toBeEnabled();
+    expect(await fixtureCallCount(page, submitExtensionName)).toBe(0);
+    await dialog.getByRole("button", { name: "Submit to Testnet" }).evaluate((button) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      }
+    });
+    await expect(dialog.getByRole("button", { name: "Submitting once…" })).toBeDisabled();
+    expect(await fixtureCallCount(page, submitExtensionName)).toBe(1);
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: submitExtensionName,
+      result: { status: "pending", transactionHash: "c".repeat(64) },
+    });
+    await expect(dialog.getByRole("status")).toContainText("Testnet accepted the transaction");
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
     const storedValues = await page.evaluate(() =>
       Object.keys(window.localStorage)
         .map((key) => window.localStorage.getItem(key) ?? "")
@@ -343,6 +355,13 @@ test.describe("ContractOps project route", () => {
     );
     expect(await fixtureCallCount(page, signTransactionName)).toBe(1);
     expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+    await dialog.getByRole("button", { name: "Submit to Testnet" }).click();
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: submitExtensionName,
+      result: { status: "pending", transactionHash: "c".repeat(64) },
+    });
+    await expect(dialog.getByRole("status")).toContainText("Testnet accepted the transaction");
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
   });
 
   test("keeps an unexpired review after wallet rejection and requires a new explicit click", async ({
@@ -371,6 +390,7 @@ test.describe("ContractOps project route", () => {
     );
     expect(await fixtureCallCount(page, signTransactionName)).toBe(2);
     expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+    await expect(dialog.getByRole("button", { name: "Submit to Testnet" })).toBeEnabled();
   });
 
   test("ignores a late wallet response after closing the review", async ({ page }) => {

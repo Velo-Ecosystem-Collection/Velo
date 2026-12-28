@@ -270,7 +270,7 @@ export const authorizeExtensionTarget = internalQuery({
 });
 
 async function requirePreparationTarget(
-  ctx: MutationCtx,
+  ctx: QueryCtx | MutationCtx,
   target: Infer<typeof extensionTargetValidator>,
 ) {
   const current = await resolveExtensionTarget(ctx, {
@@ -340,6 +340,22 @@ export const storeExtensionPreparation = internalMutation({
       expiresAt,
       intent,
     };
+    const latestForTracker = await ctx.db
+      .query("contractOpsExtensionPreparations")
+      .withIndex("by_project_id_and_tracker_id", (q) =>
+        q.eq("projectId", preparation.projectId).eq("trackerId", preparation.trackerId),
+      )
+      .order("desc")
+      .first();
+    if (
+      latestForTracker?.claimedAt !== undefined &&
+      (latestForTracker.submissionStatus === undefined ||
+        latestForTracker.submissionStatus === "pending" ||
+        latestForTracker.submissionStatus === "duplicate" ||
+        latestForTracker.submissionStatus === "unknown")
+    ) {
+      throw new Error("An extension submission is unresolved");
+    }
     // The Testnet hash is shared across projects. Only an exact unclaimed retry can reuse it.
     const existing = await ctx.db
       .query("contractOpsExtensionPreparations")
@@ -373,12 +389,125 @@ export const claimExtensionPreparation = internalMutation({
     ) {
       throw new Error("Extension preparation unavailable");
     }
-    await requirePreparationTarget(ctx, preparation);
+    const current = await requirePreparationTarget(ctx, preparation);
+    const selectedObservation =
+      preparation.entryKind === "instance" ? current.lastGoodInstance : current.lastGoodCode;
+    if (
+      selectedObservation &&
+      selectedObservation.observedLedger >= preparation.baseline.observedLedger &&
+      (selectedObservation.liveUntilLedgerSeq !== preparation.baseline.liveUntilLedgerSeq ||
+        selectedObservation.wasmHash !== preparation.baseline.wasmHash)
+    ) {
+      throw new Error("Extension target changed");
+    }
     const now = Date.now();
     if (preparation.expiresAt <= now) throw new Error("Extension preparation expired");
     if (preparation.claimedAt !== undefined) return false;
     await ctx.db.patch(preparation._id, { claimedAt: now });
     return true;
+  },
+});
+
+const extensionSubmissionResultValidator = v.union(
+  extensionTargetValidator.extend({
+    status: v.literal("authorized"),
+    preparedHash: v.string(),
+    expiresAt: v.number(),
+    intent: v.optional(extensionPreparationIntentValidator),
+    claimedAt: v.optional(v.number()),
+    submissionStatus: v.optional(
+      v.union(
+        v.literal("pending"),
+        v.literal("duplicate"),
+        v.literal("rejected"),
+        v.literal("unknown"),
+        v.literal("not_sent"),
+      ),
+    ),
+  }),
+  v.object({ status: v.literal("unauthorized") }),
+  v.object({ status: v.literal("unavailable") }),
+);
+
+/** Load a preparation only for its currently authorized source wallet. */
+export const getExtensionSubmission = internalQuery({
+  args: {
+    projectId: v.id("projects"),
+    preparationId: v.id("contractOpsExtensionPreparations"),
+  },
+  returns: extensionSubmissionResultValidator,
+  handler: async (ctx, args) => {
+    const preparation = await ctx.db.get(args.preparationId);
+    if (!preparation || preparation.projectId !== args.projectId) {
+      return { status: "unavailable" as const };
+    }
+    try {
+      await requirePreparationTarget(ctx, preparation);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        /not authenticated|unauthorized|access required|project is retired/i.test(error.message)
+      ) {
+        return { status: "unauthorized" as const };
+      }
+      return { status: "unavailable" as const };
+    }
+    return {
+      status: "authorized" as const,
+      projectId: preparation.projectId,
+      trackerId: preparation.trackerId,
+      projectContractId: preparation.projectContractId,
+      projectContractUpdatedAt: preparation.projectContractUpdatedAt,
+      contractId: preparation.contractId,
+      sourceAddress: preparation.sourceAddress,
+      network: preparation.network,
+      entryKind: preparation.entryKind,
+      ledgerKeyXdr: preparation.ledgerKeyXdr,
+      baseline: preparation.baseline,
+      preparedHash: preparation.preparedHash,
+      expiresAt: preparation.expiresAt,
+      ...(preparation.intent ? { intent: preparation.intent } : {}),
+      ...(preparation.claimedAt !== undefined ? { claimedAt: preparation.claimedAt } : {}),
+      ...(preparation.submissionStatus ? { submissionStatus: preparation.submissionStatus } : {}),
+    };
+  },
+});
+
+/** Record one sanitized send outcome after the single-use claim has been acquired. */
+export const recordExtensionSubmission = internalMutation({
+  args: {
+    preparationId: v.id("contractOpsExtensionPreparations"),
+    preparedHash: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("duplicate"),
+      v.literal("rejected"),
+      v.literal("unknown"),
+      v.literal("not_sent"),
+    ),
+  },
+  returns: v.union(
+    v.literal("pending"),
+    v.literal("duplicate"),
+    v.literal("rejected"),
+    v.literal("unknown"),
+    v.literal("not_sent"),
+  ),
+  handler: async (ctx, args) => {
+    const preparation = await ctx.db.get(args.preparationId);
+    if (
+      !preparation ||
+      preparation.preparedHash !== assertValidTransactionHash(args.preparedHash) ||
+      preparation.claimedAt === undefined
+    ) {
+      throw new Error("Extension submission unavailable");
+    }
+    if (preparation.submissionStatus) return preparation.submissionStatus;
+    await ctx.db.patch(preparation._id, {
+      submissionStatus: args.status,
+      submissionUpdatedAt: Date.now(),
+    });
+    return args.status;
   },
 });
 

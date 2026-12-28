@@ -32,7 +32,11 @@ type PreparedExtension = Extract<
 type ExtensionPreparationResult = FunctionReturnType<
   typeof api.contract_ops.action.prepareExtension
 >;
-type SignedExtension = { preparationId: string; xdr: string };
+type ExtensionSubmissionResult = FunctionReturnType<typeof api.contract_ops.action.submitExtension>;
+type SignedExtension = {
+  preparationId: Id<"contractOpsExtensionPreparations">;
+  xdr: string;
+};
 
 type ContractOpsExtensionReviewProps = {
   projectId: Id<"projects">;
@@ -91,6 +95,28 @@ function signingFailureMessage(error: unknown): string {
   return "The wallet could not sign this Testnet transaction. Your review is still available until it expires.";
 }
 
+function submissionFailureMessage(status: ExtensionSubmissionResult["status"]): string {
+  switch (status) {
+    case "unauthorized":
+      return "Your project access or wallet session changed. Refresh access and prepare a new review.";
+    case "invalid_envelope":
+      return "The signed transaction did not match this review. Prepare a new review before submitting.";
+    case "stale":
+      return "The entry or account sequence changed. Prepare a new review before submitting.";
+    case "expired":
+      return "This review expired. Prepare a new review before submitting.";
+    case "not_sent":
+      return "Access or eligibility changed before submission. No transaction was sent. Prepare a new review.";
+    case "unavailable":
+      return "Testnet could not verify this transaction. Check its hash before taking another action.";
+    case "pending":
+    case "duplicate":
+    case "rejected":
+    case "unknown":
+      return "";
+  }
+}
+
 export function ContractOpsExtensionReview({
   projectId,
   trackerId,
@@ -104,6 +130,7 @@ export function ContractOpsExtensionReview({
   const inputId = useId();
   const wallet = useWallet();
   const prepareExtension = useAction(api.contract_ops.action.prepareExtension);
+  const submitExtension = useAction(api.contract_ops.action.submitExtension);
   const generation = useRef(0);
   const signingRef = useRef(false);
   const [open, setOpen] = useState(false);
@@ -112,6 +139,8 @@ export function ContractOpsExtensionReview({
   const [reviewWalletId, setReviewWalletId] = useState<string | null>(null);
   const [wasExpired, setWasExpired] = useState(false);
   const [pending, setPending] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [submissionAttempted, setSubmissionAttempted] = useState(false);
   const [signed, setSigned] = useState<SignedExtension | null>(null);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
@@ -133,6 +162,8 @@ export function ContractOpsExtensionReview({
     setReviewWalletId(null);
     setSigned(null);
     setPending(false);
+    setSubmitting(false);
+    setSubmissionAttempted(false);
     setWasExpired(true);
     setFeedback("");
   }, [isExpired]);
@@ -152,6 +183,7 @@ export function ContractOpsExtensionReview({
     setPrepared(null);
     setSigned(null);
     setPending(false);
+    setSubmitting(false);
     setError("Your wallet changed. Reconnect and prepare a new review before signing.");
     setFeedback("");
   }, [prepared, reviewWalletId, wallet.address, wallet.identityType, wallet.walletId]);
@@ -165,6 +197,8 @@ export function ContractOpsExtensionReview({
       setReviewWalletId(null);
       setSigned(null);
       setPending(false);
+      setSubmitting(false);
+      setSubmissionAttempted(false);
       setFeedback("");
       generation.current += 1;
       signingRef.current = false;
@@ -178,6 +212,8 @@ export function ContractOpsExtensionReview({
       setReviewWalletId(null);
       setSigned(null);
       setPending(false);
+      setSubmitting(false);
+      setSubmissionAttempted(false);
       setWasExpired(true);
       setFeedback("");
     }, delay);
@@ -189,6 +225,8 @@ export function ContractOpsExtensionReview({
       generation.current += 1;
       signingRef.current = false;
       setPending(false);
+      setSubmitting(false);
+      setSubmissionAttempted(false);
       setPrepared(null);
       setSigned(null);
       setReviewWalletId(null);
@@ -200,7 +238,8 @@ export function ContractOpsExtensionReview({
   }
 
   async function handleSign() {
-    if (!prepared || pending || signingRef.current || signed || showExpired) return;
+    if (!prepared || pending || signingRef.current || signed || submissionAttempted || showExpired)
+      return;
     if (Date.now() >= prepared.expiresAt) {
       generation.current += 1;
       setPrepared(null);
@@ -274,6 +313,99 @@ export function ContractOpsExtensionReview({
     }
   }
 
+  async function handleSubmit() {
+    if (!prepared || !signed || pending || signingRef.current || submissionAttempted || showExpired)
+      return;
+    if (Date.now() >= prepared.expiresAt) {
+      setPrepared(null);
+      setSigned(null);
+      setReviewWalletId(null);
+      setWasExpired(true);
+      setFeedback("");
+      return;
+    }
+    if (
+      wallet.status !== "connected" ||
+      wallet.identityType !== "classic" ||
+      wallet.address !== prepared.review.sourceAddress ||
+      wallet.walletId !== reviewWalletId
+    ) {
+      setPrepared(null);
+      setSigned(null);
+      setReviewWalletId(null);
+      setError(
+        "Your wallet session changed. Reconnect and prepare a new review before submitting.",
+      );
+      setFeedback("");
+      return;
+    }
+
+    const submission = signed;
+    const submissionGeneration = generation.current + 1;
+    generation.current = submissionGeneration;
+    signingRef.current = true;
+    setPending(true);
+    setSubmitting(true);
+    setSigned(null);
+    setSubmissionAttempted(true);
+    setError("");
+    setFeedback(`Submitting once to Testnet. Transaction hash ${prepared.preparedHash}.`);
+
+    try {
+      const result = await submitExtension({
+        projectId,
+        preparationId: submission.preparationId,
+        signedXdr: submission.xdr,
+      });
+      if (generation.current !== submissionGeneration) return;
+      if (
+        result.status === "unauthorized" ||
+        result.status === "invalid_envelope" ||
+        result.status === "stale" ||
+        result.status === "expired" ||
+        result.status === "unavailable" ||
+        result.status === "not_sent"
+      ) {
+        setError(submissionFailureMessage(result.status));
+        setFeedback("");
+        setPrepared(null);
+        setReviewWalletId(null);
+        setSubmissionAttempted(false);
+        return;
+      }
+      if (result.status === "pending") {
+        setFeedback(
+          `Testnet accepted the transaction. Check its status by hash ${result.transactionHash}.`,
+        );
+      } else if (result.status === "duplicate") {
+        setFeedback(
+          `Testnet already has this transaction. Check its status by hash ${result.transactionHash}.`,
+        );
+      } else if (result.status === "rejected") {
+        setError(`Testnet rejected the transaction. Reference hash ${result.transactionHash}.`);
+        setFeedback("");
+      } else if (result.status === "unknown") {
+        setError(
+          `The submission outcome is unknown. Do not submit again. Check hash ${result.transactionHash}.`,
+        );
+        setFeedback("");
+      }
+    } catch {
+      if (generation.current === submissionGeneration) {
+        setError(
+          `The submission outcome is unknown. Do not submit again. Check hash ${prepared.preparedHash}.`,
+        );
+        setFeedback("");
+      }
+    } finally {
+      if (generation.current === submissionGeneration) {
+        signingRef.current = false;
+        setPending(false);
+        setSubmitting(false);
+      }
+    }
+  }
+
   function handlePrepare(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (pending) return;
@@ -294,6 +426,7 @@ export function ContractOpsExtensionReview({
     generation.current = requestGeneration;
     setPrepared(null);
     setReviewWalletId(null);
+    setSubmissionAttempted(false);
     setWasExpired(false);
     setError("");
     setFeedback("");
@@ -341,8 +474,8 @@ export function ContractOpsExtensionReview({
         <DialogHeader>
           <DialogTitle>Review {entryLabel.toLowerCase()} extension</DialogTitle>
           <DialogDescription>
-            Prepare and review a fresh Testnet transaction for the selected entry. Signing requires
-            your approval and does not submit the transaction.
+            Review a fresh Testnet transaction, approve it in your wallet, then submit it to Stellar
+            Testnet.
           </DialogDescription>
         </DialogHeader>
 
@@ -492,9 +625,14 @@ export function ContractOpsExtensionReview({
               </p>
             ) : null}
             <DialogFooter>
-              {!signed && !showExpired ? (
+              {!signed && !submissionAttempted && !showExpired ? (
                 <Button type="button" onClick={handleSign} disabled={pending || !prepared}>
                   {pending ? "Waiting for wallet…" : "Sign with wallet"}
+                </Button>
+              ) : null}
+              {(signed || submitting) && !showExpired ? (
+                <Button type="button" onClick={handleSubmit} disabled={pending || !prepared}>
+                  {submitting ? "Submitting once…" : "Submit to Testnet"}
                 </Button>
               ) : null}
               <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
@@ -503,8 +641,9 @@ export function ContractOpsExtensionReview({
             </DialogFooter>
             {pending ? (
               <p className="text-sm text-muted-foreground" role="status" aria-live="polite">
-                Confirm the transaction in your connected Testnet wallet. Closing this review
-                discards any response returned later.
+                {submitting
+                  ? "The signed envelope has been sent for one Testnet submission. Closing the review cannot cancel it."
+                  : "Confirm the transaction in your connected Testnet wallet. Closing this review discards a late signing response."}
               </p>
             ) : null}
           </section>

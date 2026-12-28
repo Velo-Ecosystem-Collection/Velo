@@ -1,11 +1,18 @@
 "use node";
 
-import { simulateTestnetContractOpsExtension } from "@repo/stellar/contract-ops-extension";
+import {
+  readTestnetContractOpsAccountSequence,
+  simulateTestnetContractOpsExtension,
+} from "@repo/stellar/contract-ops-extension";
 import {
   deriveContractCodeKey,
   deriveContractInstanceKey,
 } from "@repo/stellar/contract-ops-ledger-keys";
-import { readTestnetContractOpsTtl } from "@repo/stellar/contract-ops-rpc";
+import {
+  readTestnetContractOpsTtl,
+  submitTestnetContractOpsTransaction,
+} from "@repo/stellar/contract-ops-rpc";
+import { validateSignedTestnetContractOpsExtension } from "@repo/stellar/transaction-envelope";
 import { type Infer, v } from "convex/values";
 
 import type { Id } from "../_generated/dataModel";
@@ -15,7 +22,7 @@ import type {
 } from "@repo/stellar/contract-ops-rpc";
 
 import { internal } from "../_generated/api";
-import { action, internalAction } from "../_generated/server";
+import { action, internalAction, type ActionCtx } from "../_generated/server";
 import { getAuthenticatedIdentity } from "../auth/identity";
 import { isFreshExtensionBaseline, trackerWasmHash } from "./observations";
 import { extensionTargetValidator, verifiedExtensionTargetValidator } from "./schema";
@@ -123,6 +130,21 @@ const extensionPreparationArgsValidator = extensionTargetValidator
     expectedWasmHash: v.optional(v.string()),
     extendTo: v.number(),
   });
+
+const submitExtensionResultValidator = v.union(
+  v.object({ status: v.literal("unauthorized") }),
+  v.object({ status: v.literal("invalid_envelope") }),
+  v.object({ status: v.literal("stale") }),
+  v.object({ status: v.literal("expired") }),
+  v.object({ status: v.literal("unavailable") }),
+  v.object({ status: v.literal("pending"), transactionHash: v.string() }),
+  v.object({ status: v.literal("duplicate"), transactionHash: v.string() }),
+  v.object({ status: v.literal("rejected"), transactionHash: v.string() }),
+  v.object({ status: v.literal("unknown"), transactionHash: v.string() }),
+  v.object({ status: v.literal("not_sent"), transactionHash: v.string() }),
+);
+
+type SubmitExtensionResult = Infer<typeof submitExtensionResultValidator>;
 
 function simulationFailureStatus(reason: string) {
   if (reason === "invalid_target") return "invalid_target" as const;
@@ -256,7 +278,95 @@ function verifiedObservation(
   return observation;
 }
 
-/** Verify one tracked entry against a fresh Testnet read for downstream preparation. */
+/** Verify one tracked entry against a fresh Testnet read for downstream preparation and submission. */
+async function verifyLiveTarget(
+  ctx: ActionCtx,
+  args: ExtensionTargetArgs,
+): Promise<VerifyLiveExtensionTargetResult> {
+  const targetArgs = {
+    projectId: args.projectId,
+    trackerId: args.trackerId,
+    contractId: args.contractId,
+    sourceAddress: args.sourceAddress,
+    network: args.network,
+    entryKind: args.entryKind,
+  };
+  const authorized = await ctx.runQuery(
+    internal.contract_ops.action_internal.authorizeExtensionTarget,
+    targetArgs,
+  );
+  if (authorized.status !== "authorized") return authorized;
+
+  const expectedWasmHash = trackerWasmHash(authorized);
+  if (!expectedWasmHash) return { status: "unavailable" as const };
+  if (
+    args.expectedWasmHash !== undefined &&
+    (!/^[0-9a-f]{64}$/i.test(args.expectedWasmHash) ||
+      args.expectedWasmHash.toLowerCase() !== expectedWasmHash)
+  ) {
+    return { status: "stale" as const };
+  }
+
+  let reading: TestnetContractOpsTtlResult;
+  try {
+    reading = await readTestnetContractOpsTtl(authorized.contractId, {
+      rpcUrl: process.env.STELLAR_RPC_URL,
+      expectedWasmHash,
+    });
+  } catch {
+    reading = { ok: false, reason: "rpc_unavailable" };
+  }
+
+  const current = await ctx.runQuery(
+    internal.contract_ops.action_internal.authorizeExtensionTarget,
+    {
+      ...targetArgs,
+      expectedProjectContractUpdatedAt: authorized.projectContractUpdatedAt,
+    },
+  );
+  if (current.status === "unauthorized") return current;
+  if (current.status !== "authorized") return { status: "stale" as const };
+
+  const currentWasmHash = trackerWasmHash(current);
+  if (currentWasmHash !== expectedWasmHash) return { status: "stale" as const };
+  if (reading.ok && reading.outcome === "unsupported") {
+    return { status: "unsupported" as const };
+  }
+
+  const observation = verifiedObservation(reading, args.entryKind, expectedWasmHash, Date.now());
+  if (!observation) return { status: "unavailable" as const };
+
+  const latestTrackedLedger = Math.max(
+    current.lastGoodInstance?.observedLedger ?? 0,
+    current.lastGoodCode?.observedLedger ?? 0,
+  );
+  if (observation.observedLedger < latestTrackedLedger) return { status: "stale" as const };
+
+  const ledgerKeyXdr =
+    args.entryKind === "instance"
+      ? deriveContractInstanceKey(authorized.contractId).toXDR("base64")
+      : deriveContractCodeKey(expectedWasmHash).toXDR("base64");
+  return {
+    status: "verified" as const,
+    projectId: authorized.projectId,
+    trackerId: authorized.trackerId,
+    projectContractId: authorized.projectContractId,
+    projectContractUpdatedAt: authorized.projectContractUpdatedAt,
+    contractId: authorized.contractId,
+    sourceAddress: authorized.sourceAddress,
+    network: authorized.network,
+    entryKind: authorized.entryKind,
+    ledgerKeyXdr,
+    baseline: {
+      liveUntilLedgerSeq: observation.liveUntilLedgerSeq,
+      observedLedger: observation.observedLedger,
+      observedAt: observation.observedAt,
+      remainingLedgers: observation.remainingLedgers,
+      wasmHash: observation.wasmHash,
+    },
+  };
+}
+
 export const verifyLiveExtensionTarget = internalAction({
   args: {
     projectId: v.id("projects"),
@@ -268,90 +378,7 @@ export const verifyLiveExtensionTarget = internalAction({
     expectedWasmHash: v.optional(v.string()),
   },
   returns: verifyExtensionTargetResultValidator,
-  handler: async (ctx, args: ExtensionTargetArgs): Promise<VerifyLiveExtensionTargetResult> => {
-    const targetArgs = {
-      projectId: args.projectId,
-      trackerId: args.trackerId,
-      contractId: args.contractId,
-      sourceAddress: args.sourceAddress,
-      network: args.network,
-      entryKind: args.entryKind,
-    };
-    const authorized = await ctx.runQuery(
-      internal.contract_ops.action_internal.authorizeExtensionTarget,
-      targetArgs,
-    );
-    if (authorized.status !== "authorized") return authorized;
-
-    const expectedWasmHash = trackerWasmHash(authorized);
-    if (!expectedWasmHash) return { status: "unavailable" as const };
-    if (
-      args.expectedWasmHash !== undefined &&
-      (!/^[0-9a-f]{64}$/i.test(args.expectedWasmHash) ||
-        args.expectedWasmHash.toLowerCase() !== expectedWasmHash)
-    ) {
-      return { status: "stale" as const };
-    }
-
-    let reading: TestnetContractOpsTtlResult;
-    try {
-      reading = await readTestnetContractOpsTtl(authorized.contractId, {
-        rpcUrl: process.env.STELLAR_RPC_URL,
-        expectedWasmHash,
-      });
-    } catch {
-      reading = { ok: false, reason: "rpc_unavailable" };
-    }
-
-    const current = await ctx.runQuery(
-      internal.contract_ops.action_internal.authorizeExtensionTarget,
-      {
-        ...targetArgs,
-        expectedProjectContractUpdatedAt: authorized.projectContractUpdatedAt,
-      },
-    );
-    if (current.status === "unauthorized") return current;
-    if (current.status !== "authorized") return { status: "stale" as const };
-
-    const currentWasmHash = trackerWasmHash(current);
-    if (currentWasmHash !== expectedWasmHash) return { status: "stale" as const };
-    if (reading.ok && reading.outcome === "unsupported") {
-      return { status: "unsupported" as const };
-    }
-
-    const observation = verifiedObservation(reading, args.entryKind, expectedWasmHash, Date.now());
-    if (!observation) return { status: "unavailable" as const };
-
-    const latestTrackedLedger = Math.max(
-      current.lastGoodInstance?.observedLedger ?? 0,
-      current.lastGoodCode?.observedLedger ?? 0,
-    );
-    if (observation.observedLedger < latestTrackedLedger) return { status: "stale" as const };
-
-    const ledgerKeyXdr =
-      args.entryKind === "instance"
-        ? deriveContractInstanceKey(authorized.contractId).toXDR("base64")
-        : deriveContractCodeKey(expectedWasmHash).toXDR("base64");
-    return {
-      status: "verified" as const,
-      projectId: authorized.projectId,
-      trackerId: authorized.trackerId,
-      projectContractId: authorized.projectContractId,
-      projectContractUpdatedAt: authorized.projectContractUpdatedAt,
-      contractId: authorized.contractId,
-      sourceAddress: authorized.sourceAddress,
-      network: authorized.network,
-      entryKind: authorized.entryKind,
-      ledgerKeyXdr,
-      baseline: {
-        liveUntilLedgerSeq: observation.liveUntilLedgerSeq,
-        observedLedger: observation.observedLedger,
-        observedAt: observation.observedAt,
-        remainingLedgers: observation.remainingLedgers,
-        wasmHash: observation.wasmHash,
-      },
-    };
-  },
+  handler: verifyLiveTarget,
 });
 
 const SCHEDULED_BATCH_SIZE = 12;
@@ -534,5 +561,196 @@ export const refresh = action({
       return { status: "unsupported", trackerId: completed.trackerId };
     }
     return { status: "refreshed", trackerId: completed.trackerId };
+  },
+});
+
+function submissionResponse(
+  status: "pending" | "duplicate" | "rejected" | "unknown" | "not_sent",
+  transactionHash: string,
+): SubmitExtensionResult {
+  return { status, transactionHash };
+}
+
+/** Validate, claim and submit one wallet-signed extension, with hash-based timeout recovery. */
+export const submitExtension = action({
+  args: {
+    projectId: v.id("projects"),
+    preparationId: v.id("contractOpsExtensionPreparations"),
+    signedXdr: v.string(),
+  },
+  returns: submitExtensionResultValidator,
+  handler: async (ctx, args): Promise<SubmitExtensionResult> => {
+    if ((await getAuthenticatedIdentity(ctx)) === null) return { status: "unauthorized" };
+
+    let preparation;
+    try {
+      preparation = await ctx.runQuery(
+        internal.contract_ops.action_internal.getExtensionSubmission,
+        { projectId: args.projectId, preparationId: args.preparationId },
+      );
+    } catch {
+      return { status: "unavailable" };
+    }
+    if (preparation.status !== "authorized") return preparation;
+
+    if (preparation.claimedAt !== undefined) {
+      return submissionResponse(
+        preparation.submissionStatus ?? "unknown",
+        preparation.preparedHash,
+      );
+    }
+    if (preparation.expiresAt <= Date.now()) return { status: "expired" };
+    if (!preparation.intent) return { status: "unavailable" };
+    const intent = preparation.intent;
+
+    let envelopeFacts;
+    try {
+      envelopeFacts = validateSignedTestnetContractOpsExtension(args.signedXdr, {
+        sourceAddress: preparation.sourceAddress,
+        preparedHash: preparation.preparedHash,
+      });
+    } catch {
+      return { status: "invalid_envelope" };
+    }
+
+    const targetArgs: ExtensionTargetArgs = {
+      projectId: preparation.projectId,
+      trackerId: preparation.trackerId,
+      contractId: preparation.contractId,
+      sourceAddress: preparation.sourceAddress,
+      network: "testnet",
+      entryKind: preparation.entryKind,
+      expectedWasmHash: preparation.baseline.wasmHash,
+    };
+    const fresh = await verifyLiveTarget(ctx, targetArgs);
+    if (fresh.status === "unauthorized") return fresh;
+    if (fresh.status !== "verified") {
+      return fresh.status === "stale" || fresh.status === "unsupported"
+        ? { status: "stale" }
+        : { status: "unavailable" };
+    }
+    if (
+      fresh.ledgerKeyXdr !== preparation.ledgerKeyXdr ||
+      fresh.baseline.wasmHash !== preparation.baseline.wasmHash ||
+      fresh.baseline.liveUntilLedgerSeq !== preparation.baseline.liveUntilLedgerSeq ||
+      fresh.baseline.observedLedger < intent.simulationLedger ||
+      fresh.baseline.observedLedger >= fresh.baseline.liveUntilLedgerSeq
+    ) {
+      return { status: "stale" };
+    }
+
+    const account = await readTestnetContractOpsAccountSequence(preparation.sourceAddress, {
+      rpcUrl: process.env.STELLAR_RPC_URL,
+    });
+    if (!account.ok) {
+      return account.reason === "invalid_sequence"
+        ? { status: "stale" }
+        : { status: "unavailable" };
+    }
+    if (
+      account.latestLedger < fresh.baseline.observedLedger ||
+      account.latestLedger < intent.simulationLedger ||
+      BigInt(envelopeFacts.sequence) !== BigInt(account.sequence) + 1n
+    ) {
+      return { status: "stale" };
+    }
+
+    let claimed: boolean;
+    try {
+      claimed = await ctx.runMutation(
+        internal.contract_ops.action_internal.claimExtensionPreparation,
+        {
+          projectId: preparation.projectId,
+          preparationId: args.preparationId,
+          preparedHash: preparation.preparedHash,
+        },
+      );
+    } catch (error) {
+      return authorizationFailure(error) ? { status: "unauthorized" } : { status: "stale" };
+    }
+    if (!claimed) {
+      const latest = await ctx.runQuery(
+        internal.contract_ops.action_internal.getExtensionSubmission,
+        { projectId: args.projectId, preparationId: args.preparationId },
+      );
+      if (latest.status !== "authorized") return latest;
+      return submissionResponse(latest.submissionStatus ?? "unknown", latest.preparedHash);
+    }
+
+    const submission = await submitTestnetContractOpsTransaction(
+      args.signedXdr,
+      preparation.preparedHash,
+      {
+        rpcUrl: process.env.STELLAR_RPC_URL,
+        authorizeSend: async () => {
+          try {
+            const current = await ctx.runQuery(
+              internal.contract_ops.action_internal.getExtensionSubmission,
+              { projectId: args.projectId, preparationId: args.preparationId },
+            );
+            if (
+              current.status !== "authorized" ||
+              current.claimedAt === undefined ||
+              current.expiresAt <= Date.now() ||
+              current.preparedHash !== preparation.preparedHash
+            ) {
+              return false;
+            }
+
+            const latestTarget = await verifyLiveTarget(ctx, targetArgs);
+            if (
+              latestTarget.status !== "verified" ||
+              latestTarget.ledgerKeyXdr !== preparation.ledgerKeyXdr ||
+              latestTarget.baseline.wasmHash !== preparation.baseline.wasmHash ||
+              latestTarget.baseline.liveUntilLedgerSeq !==
+                preparation.baseline.liveUntilLedgerSeq ||
+              latestTarget.baseline.observedLedger < intent.simulationLedger ||
+              latestTarget.baseline.observedLedger >= latestTarget.baseline.liveUntilLedgerSeq
+            ) {
+              return false;
+            }
+
+            const latestAccount = await readTestnetContractOpsAccountSequence(
+              preparation.sourceAddress,
+              { rpcUrl: process.env.STELLAR_RPC_URL },
+            );
+            if (
+              !latestAccount.ok ||
+              latestAccount.latestLedger < latestTarget.baseline.observedLedger ||
+              latestAccount.latestLedger < intent.simulationLedger ||
+              BigInt(envelopeFacts.sequence) !== BigInt(latestAccount.sequence) + 1n
+            ) {
+              return false;
+            }
+
+            const finalAuthorization = await ctx.runQuery(
+              internal.contract_ops.action_internal.getExtensionSubmission,
+              { projectId: args.projectId, preparationId: args.preparationId },
+            );
+            return (
+              finalAuthorization.status === "authorized" &&
+              finalAuthorization.claimedAt !== undefined &&
+              finalAuthorization.expiresAt > Date.now() &&
+              finalAuthorization.preparedHash === preparation.preparedHash
+            );
+          } catch {
+            return false;
+          }
+        },
+      },
+    );
+    try {
+      const status = await ctx.runMutation(
+        internal.contract_ops.action_internal.recordExtensionSubmission,
+        {
+          preparationId: args.preparationId,
+          preparedHash: preparation.preparedHash,
+          status: submission.status,
+        },
+      );
+      return submissionResponse(status, preparation.preparedHash);
+    } catch {
+      return submissionResponse("unknown", preparation.preparedHash);
+    }
   },
 });

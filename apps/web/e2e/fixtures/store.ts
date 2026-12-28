@@ -1605,6 +1605,7 @@ export class GasFixtureStore {
       "contract_ops/action:startTracking",
       "contract_ops/action:refresh",
       "contract_ops/action:prepareExtension",
+      "contract_ops/action:submitExtension",
       "contract_ops/mutation:stopTracking",
       "contract_ops/mutation:updateWarningSettings",
       "projects/query:listApiKeys",

@@ -7,6 +7,7 @@ import { deriveContractInstanceKey } from "./contract-ops-ledger-keys.ts";
 import {
   readTestnetContractOpsLedgerEntries,
   simulateTestnetContractOpsTransaction,
+  submitTestnetContractOpsTransaction,
   TESTNET_CONTRACT_OPS_RPC_MAX_RESPONSE_BYTES,
   TESTNET_CONTRACT_OPS_RPC_TIMEOUT_MS,
 } from "./contract-ops-rpc.ts";
@@ -124,6 +125,84 @@ test("simulates only the requested unsigned XDR through the bounded Testnet RPC 
   });
   assert.equal(sequence.requests[1]?.init.redirect, "error");
   assert.ok(sequence.requests[1]?.init.signal instanceof AbortSignal);
+});
+
+test("submits once with Testnet status and verifies the returned transaction hash", async () => {
+  const transactionHash = "ab".repeat(32);
+  const pending = fetchSequence([
+    testnetNetworkResponse(),
+    success(1, { status: "PENDING", hash: transactionHash, latestLedger: 10 }),
+  ]);
+  assert.deepEqual(
+    await submitTestnetContractOpsTransaction("c2lnbmVk", transactionHash, {
+      fetch: pending.fetcher,
+    }),
+    { status: "pending" },
+  );
+  assert.equal(JSON.parse(String(pending.requests[1]?.init.body)).method, "sendTransaction");
+  assert.deepEqual(JSON.parse(String(pending.requests[1]?.init.body)).params, {
+    transaction: "c2lnbmVk",
+  });
+
+  const mismatch = fetchSequence([
+    testnetNetworkResponse(),
+    success(1, { status: "PENDING", hash: "cd".repeat(32), latestLedger: 10 }),
+    testnetNetworkResponse(),
+    success(1, { status: "NOT_FOUND", txHash: transactionHash }),
+  ]);
+  assert.deepEqual(
+    await submitTestnetContractOpsTransaction("c2lnbmVk", transactionHash, {
+      fetch: mismatch.fetcher,
+    }),
+    { status: "unknown" },
+  );
+  assert.equal(JSON.parse(String(mismatch.requests[3]?.init.body)).method, "getTransaction");
+});
+
+test("looks up the known hash once when sendTransaction times out", async () => {
+  const transactionHash = "ef".repeat(32);
+  const requests: Array<{ method: string; params?: Record<string, string> }> = [];
+  const fetcher = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as {
+      method: string;
+      params?: Record<string, string>;
+    };
+    requests.push(body);
+    if (body.method === "getNetwork") {
+      return testnetNetworkResponse();
+    }
+    if (body.method === "sendTransaction") throw new Error("connection closed");
+    if (body.method === "getTransaction") {
+      return success(1, { status: "NOT_FOUND", txHash: transactionHash });
+    }
+    throw new Error(`Unexpected RPC method ${body.method}`);
+  }) as typeof fetch;
+
+  assert.deepEqual(
+    await submitTestnetContractOpsTransaction("c2lnbmVk", transactionHash, { fetch: fetcher }),
+    { status: "unknown" },
+  );
+  assert.deepEqual(
+    requests.map((request) => request.method),
+    ["getNetwork", "sendTransaction", "getNetwork", "getTransaction"],
+  );
+  assert.equal(requests[3]?.params?.hash, transactionHash);
+});
+
+test("rechecks send authorization after Testnet preflight and before transmission", async () => {
+  const transactionHash = "12".repeat(32);
+  const sequence = fetchSequence([testnetNetworkResponse()]);
+  assert.deepEqual(
+    await submitTestnetContractOpsTransaction("c2lnbmVk", transactionHash, {
+      fetch: sequence.fetcher,
+      authorizeSend: async () => false,
+    }),
+    { status: "not_sent" },
+  );
+  assert.deepEqual(
+    sequence.requests.map((request) => JSON.parse(String(request.init.body)).method),
+    ["getNetwork"],
+  );
 });
 
 test("sanitizes simulation failures and enforces the response size limit", async () => {

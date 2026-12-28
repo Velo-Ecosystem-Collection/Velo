@@ -56,7 +56,7 @@ function rpcEnvelope(result: unknown) {
   return rpcResponse({ jsonrpc: "2.0", id: 1, result });
 }
 
-function accountLedgerRow(sourceAddress: string) {
+function accountLedgerRow(sourceAddress: string, sequence = "9007199254740993") {
   const key = xdr.LedgerKey.account(
     new xdr.LedgerKeyAccount({
       accountId: Keypair.fromPublicKey(sourceAddress).xdrAccountId(),
@@ -65,7 +65,7 @@ function accountLedgerRow(sourceAddress: string) {
   const entry = new xdr.AccountEntry({
     accountId: key.account().accountId(),
     balance: xdr.Int64.fromString("10000000"),
-    seqNum: xdr.Int64.fromString("9007199254740993"),
+    seqNum: xdr.Int64.fromString(sequence),
     numSubEntries: 0,
     inflationDest: null,
     flags: 0,
@@ -103,7 +103,14 @@ function archivalLedgerRow() {
 
 function installExtensionSimulationRpc(
   sourceAddress = OWNER,
-  options: { holdSimulation?: boolean; failSimulation?: boolean } = {},
+  options: {
+    holdSimulation?: boolean;
+    failSimulation?: boolean;
+    sendMode?: "pending" | "timeout";
+    accountSequence?: string;
+    sequenceAfterFirstLedgerRead?: string;
+    ledgerLatest?: number;
+  } = {},
 ) {
   let markSimulationStarted!: () => void;
   let releaseSimulation!: () => void;
@@ -113,18 +120,25 @@ function installExtensionSimulationRpc(
   const simulationReleased = new Promise<void>((resolve) => {
     releaseSimulation = resolve;
   });
+  let sendCount = 0;
+  let ledgerEntryReadCount = 0;
   const fetcher = (async (_input: string | URL | Request, init?: RequestInit) => {
     const request = JSON.parse(String(init?.body)) as {
       method: string;
-      params?: { transaction?: string };
+      params?: { transaction?: string; hash?: string };
     };
     if (request.method === "getNetwork") {
       return rpcEnvelope({ passphrase: Networks.TESTNET });
     }
     if (request.method === "getLedgerEntries") {
+      ledgerEntryReadCount += 1;
+      const sequence =
+        ledgerEntryReadCount > 1
+          ? (options.sequenceAfterFirstLedgerRead ?? options.accountSequence)
+          : options.accountSequence;
       return rpcEnvelope({
-        latestLedger: 205,
-        entries: [accountLedgerRow(sourceAddress), archivalLedgerRow()],
+        latestLedger: options.ledgerLatest ?? 205,
+        entries: [accountLedgerRow(sourceAddress, sequence), archivalLedgerRow()],
       });
     }
     if (request.method === "simulateTransaction" && request.params?.transaction) {
@@ -147,11 +161,24 @@ function installExtensionSimulationRpc(
         minResourceFee: "12345",
       });
     }
+    if (request.method === "sendTransaction" && request.params?.transaction) {
+      sendCount += 1;
+      if (options.sendMode === "timeout") throw new Error("Connection closed after send");
+      const transaction = new Transaction(request.params.transaction, Networks.TESTNET);
+      return rpcEnvelope({
+        status: "PENDING",
+        hash: transaction.hash().toString("hex"),
+        latestLedger: options.ledgerLatest ?? 210,
+      });
+    }
+    if (request.method === "getTransaction" && request.params?.hash) {
+      return rpcEnvelope({ status: "NOT_FOUND", txHash: request.params.hash });
+    }
     throw new Error(`Unexpected RPC method ${request.method}`);
   }) as typeof fetch;
   vi.stubEnv("STELLAR_RPC_URL", "https://contractops-test.example/rpc");
   vi.stubGlobal("fetch", fetcher);
-  return { simulationStarted, releaseSimulation };
+  return { simulationStarted, releaseSimulation, sendCount: () => sendCount };
 }
 
 function asWallet(t: ReturnType<typeof convexTest>, address: string) {
@@ -641,8 +668,165 @@ async function verifiedPreparation(
   };
 }
 
-const { storeExtensionPreparation, claimExtensionPreparation } =
+const { storeExtensionPreparation, claimExtensionPreparation, recordExtensionSubmission } =
   internal.contract_ops.action_internal;
+
+async function preparedSignedExtension(
+  t: ReturnType<typeof convexTest>,
+  submissionRpcOptions: Parameters<typeof installExtensionSimulationRpc>[1] = {},
+) {
+  const tracked = await seedExtensionHash(t);
+  const wallet = Keypair.random();
+  const sourceAddress = wallet.publicKey();
+  await t.run((ctx) =>
+    ctx.db.insert("projectMemberships", {
+      projectId: tracked.projectId,
+      walletAddress: sourceAddress,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }),
+  );
+  const initialObservation = { ...OBSERVATION, observedAt: Date.now() };
+  setReading({
+    ok: true,
+    outcome: "success",
+    instance: initialObservation,
+    code: initialObservation,
+  });
+  installExtensionSimulationRpc(sourceAddress);
+  const preparation = await asWallet(t, sourceAddress).action(
+    api.contract_ops.action.prepareExtension,
+    {
+      ...extensionArgs(tracked, "instance"),
+      sourceAddress,
+      extendTo: 1_000,
+    },
+  );
+  if (preparation.status !== "prepared") throw new Error("Expected prepared extension");
+  const signed = new Transaction(preparation.unsignedXdr, Networks.TESTNET);
+  signed.sign(wallet);
+  const freshObservation = {
+    ...initialObservation,
+    observedLedger: 207,
+    remainingLedgers: initialObservation.liveUntilLedgerSeq - 207,
+  };
+  setReading({ ok: true, outcome: "success", instance: freshObservation, code: freshObservation });
+  const rpc = installExtensionSimulationRpc(sourceAddress, {
+    ledgerLatest: 210,
+    ...submissionRpcOptions,
+  });
+  return { tracked, wallet, sourceAddress, preparation, signedXdr: signed.toXDR(), rpc };
+}
+
+test("submits a signed extension once, returns its saved outcome on replay, and fences concurrent calls", async () => {
+  const t = convexTest(schema, modules);
+  const submission = await preparedSignedExtension(t);
+  const args = {
+    projectId: submission.tracked.projectId,
+    preparationId: submission.preparation.preparationId,
+    signedXdr: submission.signedXdr,
+  };
+  const member = asWallet(t, submission.sourceAddress);
+  const results = await Promise.all([
+    member.action(api.contract_ops.action.submitExtension, args),
+    member.action(api.contract_ops.action.submitExtension, args),
+  ]);
+
+  expect(
+    results.every((result) => result.status === "pending" || result.status === "unknown"),
+  ).toBe(true);
+  expect(submission.rpc.sendCount()).toBe(1);
+  const replay = await member.action(api.contract_ops.action.submitExtension, args);
+  expect(replay).toEqual({
+    status: "pending",
+    transactionHash: submission.preparation.preparedHash,
+  });
+  expect(submission.rpc.sendCount()).toBe(1);
+  expect(await t.run((ctx) => ctx.db.get(submission.preparation.preparationId))).toMatchObject({
+    claimedAt: expect.any(Number),
+    preparedHash: submission.preparation.preparedHash,
+    submissionStatus: "pending",
+    submissionUpdatedAt: expect.any(Number),
+  });
+});
+
+test("does not send unsigned, altered, expired, or wrong-sequence extension envelopes", async () => {
+  const t = convexTest(schema, modules);
+  const submission = await preparedSignedExtension(t);
+  const member = asWallet(t, submission.sourceAddress);
+  const args = {
+    projectId: submission.tracked.projectId,
+    preparationId: submission.preparation.preparationId,
+    signedXdr: submission.preparation.unsignedXdr,
+  };
+  expect(await member.action(api.contract_ops.action.submitExtension, args)).toEqual({
+    status: "invalid_envelope",
+  });
+  expect(submission.rpc.sendCount()).toBe(0);
+
+  const changedSequence = installExtensionSimulationRpc(submission.sourceAddress, {
+    accountSequence: "9007199254740994",
+    ledgerLatest: 210,
+  });
+  expect(
+    await member.action(api.contract_ops.action.submitExtension, {
+      ...args,
+      signedXdr: submission.signedXdr,
+    }),
+  ).toEqual({ status: "stale" });
+  expect(changedSequence.sendCount()).toBe(0);
+});
+
+test("rechecks the account sequence after Testnet preflight and records a proven unsent result", async () => {
+  const t = convexTest(schema, modules);
+  const submission = await preparedSignedExtension(t, {
+    sequenceAfterFirstLedgerRead: "9007199254740994",
+  });
+  const member = asWallet(t, submission.sourceAddress);
+  const result = await member.action(api.contract_ops.action.submitExtension, {
+    projectId: submission.tracked.projectId,
+    preparationId: submission.preparation.preparationId,
+    signedXdr: submission.signedXdr,
+  });
+
+  expect(result).toEqual({
+    status: "not_sent",
+    transactionHash: submission.preparation.preparedHash,
+  });
+  expect(submission.rpc.sendCount()).toBe(0);
+  expect(await t.run((ctx) => ctx.db.get(submission.preparation.preparationId))).toMatchObject({
+    claimedAt: expect.any(Number),
+    submissionStatus: "not_sent",
+    submissionUpdatedAt: expect.any(Number),
+  });
+});
+
+test("recovers a lost send response by hash and never resends the claimed envelope", async () => {
+  const t = convexTest(schema, modules);
+  const submission = await preparedSignedExtension(t);
+  const member = asWallet(t, submission.sourceAddress);
+  const rpc = installExtensionSimulationRpc(submission.sourceAddress, {
+    sendMode: "timeout",
+    ledgerLatest: 210,
+  });
+  const args = {
+    projectId: submission.tracked.projectId,
+    preparationId: submission.preparation.preparationId,
+    signedXdr: submission.signedXdr,
+  };
+  expect(await member.action(api.contract_ops.action.submitExtension, args)).toEqual({
+    status: "unknown",
+    transactionHash: submission.preparation.preparedHash,
+  });
+  expect(rpc.sendCount()).toBe(1);
+  expect(await member.action(api.contract_ops.action.submitExtension, args)).toEqual({
+    status: "unknown",
+    transactionHash: submission.preparation.preparedHash,
+  });
+  expect(rpc.sendCount()).toBe(1);
+});
 
 test.each(["instance", "code"] as const)(
   "prepares the verified %s entry and stores the simulated wallet review",
@@ -901,8 +1085,40 @@ test("concurrent preparation retries reuse one record and only one claim succeed
   expect(results.filter(Boolean)).toHaveLength(1);
   expect(await owner.mutation(claimExtensionPreparation, claim)).toBe(false);
   await expect(owner.mutation(storeExtensionPreparation, args)).rejects.toThrow(
-    "Extension preparation unavailable",
+    "An extension submission is unresolved",
   );
+});
+
+test("blocks a new preparation until the claimed submission has a resolved outcome", async () => {
+  const t = convexTest(schema, modules);
+  const owner = asWallet(t, OWNER);
+  const args = await verifiedPreparation(t, await seedExtensionHash(t));
+  const preparationId = await owner.mutation(storeExtensionPreparation, args);
+  const claim = {
+    projectId: args.target.projectId,
+    preparationId,
+    preparedHash: args.preparedHash,
+  };
+
+  expect(await owner.mutation(claimExtensionPreparation, claim)).toBe(true);
+  await expect(
+    owner.mutation(storeExtensionPreparation, {
+      ...args,
+      preparedHash: "d".repeat(64),
+    }),
+  ).rejects.toThrow("An extension submission is unresolved");
+
+  await owner.mutation(recordExtensionSubmission, {
+    preparationId,
+    preparedHash: args.preparedHash,
+    status: "not_sent",
+  });
+  await expect(
+    owner.mutation(storeExtensionPreparation, {
+      ...args,
+      preparedHash: "d".repeat(64),
+    }),
+  ).resolves.toBeDefined();
 });
 
 test("a second project cannot reuse the hash or claim another project's preparation", async () => {

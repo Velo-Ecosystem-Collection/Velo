@@ -454,7 +454,7 @@ test("validates wallet-signed simulated envelopes for both selected entry kinds"
         sourceAddress: SOURCE,
         preparedHash: result.preparedHash,
       }),
-      { transactionHash: result.preparedHash },
+      { transactionHash: result.preparedHash, sequence: signedTransaction.sequence },
     );
   }
 });

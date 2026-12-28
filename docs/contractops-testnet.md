@@ -1,6 +1,6 @@
 # ContractOps Testnet operator and reviewer guide
 
-This guide covers live inspection of a supported Soroban contract’s contract-instance and WASM-code TTL in Velo ContractOps. The first release is read-only and uses Stellar Testnet.
+This guide covers live inspection and owner/editor authorized TTL extension for supported Soroban contract-instance and WASM-code entries in Velo ContractOps. The extension path uses Stellar Testnet and the member’s connected classic wallet.
 
 ## Before you start
 
@@ -8,7 +8,17 @@ This guide covers live inspection of a supported Soroban contract’s contract-i
 - Sign in to that project with an owner or editor account to start tracking, refresh, and untrack. A viewer can inspect readings without changing tracking.
 - Confirm the public contract ID is a Stellar contract address on Testnet.
 
-ContractOps reads the linked contract’s instance entry, discovers its WASM hash, then reads the instance and matching WASM code entries together. It does not extend TTL or change anything on Stellar.
+ContractOps reads the linked contract’s instance entry, discovers its WASM hash, then reads the instance and matching WASM code entries together. For an extension, it prepares one supported entry, shows the simulated fee and baseline, asks the member to sign in their wallet, and waits for a separate **Submit to Testnet** click. The server checks project access, the saved target and live TTL, the prepared transaction hash, and the current account sequence before it claims the preparation. After Testnet preflight it repeats authorization and link checks, rereads the selected target and account sequence, then submits the transaction once. The server never holds the member’s signing key.
+
+## Submit an authorized extension
+
+1. Open **Observe → ContractOps** in the project and choose a tracked instance or WASM code entry with a current reading. Owners and editors can submit, while viewers remain read-only.
+2. Review the Testnet source wallet, selected entry, live-until and remaining TTL, requested lifetime, simulation ledger, fees, and review expiry.
+3. Select **Sign with wallet** and approve the transaction in the connected classic Testnet wallet.
+4. Review the dialog again, then select **Submit to Testnet** to authorize the one-time network submission.
+5. Save the displayed transaction hash. A pending or unknown outcome remains associated with that hash and cannot be submitted again from the same preparation. Continue with hash-based receipt recovery when sub-sprint 11 is available.
+
+If the selected entry’s live-until value or WASM executable changes, or the account sequence advances, ContractOps requires a new review. A timeout triggers one bounded lookup by the saved hash. `NOT_FOUND` is unresolved and does not prove the send failed. Sub-sprint 10 does not yet expose the durable receipt projection or post-confirmation TTL verification, which are planned for sub-sprints 11 and 12. This local implementation has deterministic tests; hosted submission and reviewer evidence remain pending.
 
 ## Check TTL from a terminal
 

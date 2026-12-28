@@ -585,7 +585,6 @@ Before evaluating Velo, keep these constraints in view:
 
 - Payment flows target Stellar Testnet.
 - The Testnet contract IDs above still require explicit configuration and validation in each hosted environment.
-- Checkout code is implemented, but the full wallet-to-webhook path still needs live rehearsal on target devices.
 - Provider settlement is not available yet. Integration with a new Philippine payment provider is underway; historical PDAX records remain accessible.
 - Mainnet settlement, production compliance workflows, and production custody are not implemented.
 - Public API rate limiting still needs distributed production hardening.

@@ -10,6 +10,7 @@ const contractId = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 const wasmHash = "a".repeat(64);
 const ownerAddress = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 const editorAddress = "GDJI5PQTBNDY3RHOV7WXGOMAL2S54WQRS6ZOKHOE7BNMFO7GCAH7TR5R";
+const signTransactionName = "wallet/signTransaction";
 
 declare global {
   interface Window {
@@ -64,6 +65,27 @@ function preparedExtension(entryKind: "instance" | "code", sourceAddress: string
       totalFeeStroops: 180_100,
     },
   };
+}
+
+async function prepareExtensionReview(
+  page: Page,
+  entryKind: "instance" | "code",
+  sourceAddress: string,
+) {
+  const entryName = entryKind === "instance" ? "Contract instance" : "WASM code";
+  const entry = page.getByRole("region", { name: entryName }).first();
+  await entry.getByRole("button", { name: "Review extension" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Requested lifetime in ledgers").fill("12000");
+  await dialog.getByRole("button", { name: "Prepare review" }).click();
+  await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+    name: prepareExtensionName,
+    result: preparedExtension(entryKind, sourceAddress),
+  });
+  await expect(
+    dialog.getByRole("heading", { name: "Simulated transaction details" }),
+  ).toBeVisible();
+  return dialog;
 }
 
 test.describe("ContractOps project route", () => {
@@ -274,6 +296,184 @@ test.describe("ContractOps project route", () => {
     });
     await expect(codeDialog.getByText(wasmHash)).toBeVisible();
     expect(await page.evaluate(() => window.__veloGasE2E?.getSignTransactionCount())).toBe(0);
+  });
+
+  test("requires explicit wallet approval for an instance extension and keeps the signed XDR in memory", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+    expect(await fixtureCallCount(page, signTransactionName)).toBe(0);
+    await expect(dialog.getByRole("button", { name: "Sign with wallet" })).toBeEnabled();
+    await expect(dialog.getByRole("button", { name: "Close review" })).toBeEnabled();
+
+    await dialog.getByRole("button", { name: "Sign with wallet" }).focus();
+    await page.keyboard.press("Enter");
+
+    const signCall = (await fixtureCalls(page)).find(
+      (call) => call.functionName === signTransactionName,
+    );
+    expect(signCall?.args).toEqual({ xdr: "unsigned-testnet-envelope" });
+    await expect(dialog.getByRole("status")).toContainText(
+      "Wallet signature received. Transaction has not been submitted.",
+    );
+    await expect(dialog.getByRole("button", { name: "Sign with wallet" })).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+    const storedValues = await page.evaluate(() =>
+      Object.keys(window.localStorage)
+        .map((key) => window.localStorage.getItem(key) ?? "")
+        .join("\n"),
+    );
+    expect(storedValues).not.toContain("unsigned-testnet-envelope");
+  });
+
+  test("allows an editor to sign a code extension with their connected wallet", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "editor", projectId: "project-gas-owner" });
+
+    const dialog = await prepareExtensionReview(page, "code", editorAddress);
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+
+    await expect(dialog.getByRole("status")).toContainText(
+      "Wallet signature received. Transaction has not been submitted.",
+    );
+    expect(await fixtureCallCount(page, signTransactionName)).toBe(1);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("keeps an unexpired review after wallet rejection and requires a new explicit click", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    const signButton = dialog.getByRole("button", { name: "Sign with wallet" });
+    await signButton.evaluate((button) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      }
+    });
+    await expect(dialog.getByRole("button", { name: "Waiting for wallet…" })).toBeDisabled();
+    expect(await fixtureCallCount(page, signTransactionName)).toBe(1);
+
+    await page.evaluate(() => window.__veloGasE2E?.rejectSigning("WALLET_REJECTED"));
+    await expect(dialog.getByRole("alert")).toContainText("Signing was declined");
+    await expect(signButton).toBeEnabled();
+    await signButton.click();
+    await expect(dialog.getByRole("status")).toContainText(
+      "Wallet signature received. Transaction has not been submitted.",
+    );
+    expect(await fixtureCallCount(page, signTransactionName)).toBe(2);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("ignores a late wallet response after closing the review", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await dialog.getByRole("button", { name: "Close review" }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("invalidates a signing response after the wallet account changes", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await page.evaluate(() => window.__veloGasE2E?.configure({ session: "editor" }));
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(
+      page
+        .getByRole("dialog")
+        .getByText("Wallet signature received. Transaction has not been submitted."),
+    ).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("invalidates a signing response after switching wallet providers for the same account", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await page.evaluate(() =>
+      window.__veloGasE2E?.configure({ session: "owner", walletId: "second-e2e-wallet" }),
+    );
+    await expect(dialog.getByRole("alert")).toContainText("Your wallet changed");
+
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(
+      dialog.getByText("Wallet signature received. Transaction has not been submitted."),
+    ).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("ignores a late wallet response after disconnecting", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await page.evaluate(() => window.__veloGasE2E?.configure({ session: "disconnected" }));
+    await expect(page).toHaveURL(/\/login/);
+
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("expires an in-flight signing handoff and discards its late result", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await page.clock.fastForward(121_000);
+    await expect(
+      dialog.getByText("This review expired. Prepare a new review before continuing."),
+    ).toBeVisible();
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(
+      dialog.getByText("Wallet signature received. Transaction has not been submitted."),
+    ).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
   });
 
   test("discards a preparation response after the member cancels", async ({ page }) => {

@@ -1,5 +1,6 @@
 "use client";
 
+import { useWallet } from "@/core/wallet/wallet-provider";
 import { api } from "@repo/backend/convex/_generated/api";
 import { Button } from "@repo/ui/components/ui/button";
 import {
@@ -31,6 +32,7 @@ type PreparedExtension = Extract<
 type ExtensionPreparationResult = FunctionReturnType<
   typeof api.contract_ops.action.prepareExtension
 >;
+type SignedExtension = { preparationId: string; xdr: string };
 
 type ContractOpsExtensionReviewProps = {
   projectId: Id<"projects">;
@@ -74,6 +76,21 @@ function failureMessage(status: Exclude<ExtensionPreparationResult["status"], "p
   }
 }
 
+function signingFailureMessage(error: unknown): string {
+  if (error && typeof error === "object" && "code" in error) {
+    if (error.code === "WALLET_REJECTED") {
+      return "Signing was declined. Your review is still available until it expires.";
+    }
+    if (error.code === "WALLET_STALE_SESSION" || error.code === "WALLET_NOT_CONNECTED") {
+      return "Your wallet session changed. Reconnect and prepare a new review before signing.";
+    }
+    if (error.code === "WALLET_NETWORK_MISMATCH") {
+      return "Your wallet is no longer on Testnet. Reconnect on Testnet and prepare a new review.";
+    }
+  }
+  return "The wallet could not sign this Testnet transaction. Your review is still available until it expires.";
+}
+
 export function ContractOpsExtensionReview({
   projectId,
   trackerId,
@@ -85,13 +102,17 @@ export function ContractOpsExtensionReview({
   now,
 }: ContractOpsExtensionReviewProps) {
   const inputId = useId();
+  const wallet = useWallet();
   const prepareExtension = useAction(api.contract_ops.action.prepareExtension);
   const generation = useRef(0);
+  const signingRef = useRef(false);
   const [open, setOpen] = useState(false);
   const [extendToDraft, setExtendToDraft] = useState("");
   const [prepared, setPrepared] = useState<PreparedExtension | null>(null);
+  const [reviewWalletId, setReviewWalletId] = useState<string | null>(null);
   const [wasExpired, setWasExpired] = useState(false);
   const [pending, setPending] = useState(false);
+  const [signed, setSigned] = useState<SignedExtension | null>(null);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
   const isExpired = prepared !== null && now >= prepared.expiresAt;
@@ -106,21 +127,151 @@ export function ContractOpsExtensionReview({
 
   useEffect(() => {
     if (!isExpired) return;
+    generation.current += 1;
+    signingRef.current = false;
     setPrepared(null);
+    setReviewWalletId(null);
+    setSigned(null);
+    setPending(false);
     setWasExpired(true);
     setFeedback("");
   }, [isExpired]);
 
+  useEffect(() => {
+    if (!prepared) return;
+    if (
+      wallet.address === prepared.review.sourceAddress &&
+      wallet.identityType === "classic" &&
+      wallet.walletId === reviewWalletId
+    ) {
+      return;
+    }
+
+    generation.current += 1;
+    signingRef.current = false;
+    setPrepared(null);
+    setSigned(null);
+    setPending(false);
+    setError("Your wallet changed. Reconnect and prepare a new review before signing.");
+    setFeedback("");
+  }, [prepared, reviewWalletId, wallet.address, wallet.identityType, wallet.walletId]);
+
+  useEffect(() => {
+    if (!open || !prepared || wasExpired) return;
+    const delay = prepared.expiresAt - Date.now();
+    if (delay <= 0) {
+      setWasExpired(true);
+      setPrepared(null);
+      setReviewWalletId(null);
+      setSigned(null);
+      setPending(false);
+      setFeedback("");
+      generation.current += 1;
+      signingRef.current = false;
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      generation.current += 1;
+      signingRef.current = false;
+      setPrepared(null);
+      setReviewWalletId(null);
+      setSigned(null);
+      setPending(false);
+      setWasExpired(true);
+      setFeedback("");
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [open, prepared, signed, wasExpired]);
+
   function handleOpenChange(nextOpen: boolean) {
     if (!nextOpen) {
       generation.current += 1;
+      signingRef.current = false;
       setPending(false);
       setPrepared(null);
+      setSigned(null);
+      setReviewWalletId(null);
       setWasExpired(false);
       setError("");
       setFeedback("");
     }
     setOpen(nextOpen);
+  }
+
+  async function handleSign() {
+    if (!prepared || pending || signingRef.current || signed || showExpired) return;
+    if (Date.now() >= prepared.expiresAt) {
+      generation.current += 1;
+      setPrepared(null);
+      setSigned(null);
+      setReviewWalletId(null);
+      setPending(false);
+      setWasExpired(true);
+      setError("");
+      setFeedback("");
+      return;
+    }
+    if (
+      wallet.status !== "connected" ||
+      wallet.identityType !== "classic" ||
+      wallet.address !== prepared.review.sourceAddress ||
+      wallet.walletId !== reviewWalletId
+    ) {
+      setPrepared(null);
+      setSigned(null);
+      setReviewWalletId(null);
+      setError("Your wallet session changed. Reconnect and prepare a new review before signing.");
+      setFeedback("");
+      return;
+    }
+
+    const signingGeneration = generation.current + 1;
+    generation.current = signingGeneration;
+    signingRef.current = true;
+    setPending(true);
+    setError("");
+    setFeedback("Approve the reviewed Testnet transaction in your wallet.");
+
+    try {
+      const signedXdr = await wallet.signTransaction(prepared.unsignedXdr);
+      if (generation.current !== signingGeneration) return;
+      if (Date.now() >= prepared.expiresAt) {
+        setPrepared(null);
+        setSigned(null);
+        setReviewWalletId(null);
+        setWasExpired(true);
+        setFeedback("");
+        return;
+      }
+      if (typeof signedXdr !== "string" || signedXdr.trim().length === 0) {
+        throw new Error("Wallet returned an empty signed transaction.");
+      }
+      setPrepared({ ...prepared, unsignedXdr: "" });
+      setSigned({ preparationId: prepared.preparationId, xdr: signedXdr });
+      setFeedback("Wallet signature received. Transaction has not been submitted.");
+    } catch (signError) {
+      if (generation.current !== signingGeneration) return;
+      if (
+        signError &&
+        typeof signError === "object" &&
+        "code" in signError &&
+        (signError.code === "WALLET_STALE_SESSION" ||
+          signError.code === "WALLET_NOT_CONNECTED" ||
+          signError.code === "WALLET_NETWORK_MISMATCH")
+      ) {
+        setPrepared(null);
+        setSigned(null);
+        setReviewWalletId(null);
+      }
+      setError(signingFailureMessage(signError));
+      setFeedback("");
+    } finally {
+      if (generation.current === signingGeneration) {
+        signingRef.current = false;
+        setPending(false);
+      }
+    }
   }
 
   function handlePrepare(event: FormEvent<HTMLFormElement>) {
@@ -142,6 +293,7 @@ export function ContractOpsExtensionReview({
     const requestGeneration = generation.current + 1;
     generation.current = requestGeneration;
     setPrepared(null);
+    setReviewWalletId(null);
     setWasExpired(false);
     setError("");
     setFeedback("");
@@ -162,6 +314,7 @@ export function ContractOpsExtensionReview({
         if (result.status === "prepared") {
           setWasExpired(false);
           setPrepared(result);
+          setReviewWalletId(wallet.walletId);
           setFeedback("Fresh Testnet review is ready.");
           return;
         }
@@ -188,8 +341,8 @@ export function ContractOpsExtensionReview({
         <DialogHeader>
           <DialogTitle>Review {entryLabel.toLowerCase()} extension</DialogTitle>
           <DialogDescription>
-            Prepare a fresh Testnet transaction for the selected entry. Preparation does not sign or
-            submit the transaction.
+            Prepare and review a fresh Testnet transaction for the selected entry. Signing requires
+            your approval and does not submit the transaction.
           </DialogDescription>
         </DialogHeader>
 
@@ -328,16 +481,32 @@ export function ContractOpsExtensionReview({
                 <dd>{formatUtc(prepared.expiresAt)}</dd>
               </div>
             </dl>
+            {error ? (
+              <p className="text-sm text-destructive" role="alert">
+                {error}
+              </p>
+            ) : null}
             {feedback ? (
               <p className="text-sm text-muted-foreground" role="status" aria-live="polite">
                 {feedback}
               </p>
             ) : null}
             <DialogFooter>
+              {!signed && !showExpired ? (
+                <Button type="button" onClick={handleSign} disabled={pending || !prepared}>
+                  {pending ? "Waiting for wallet…" : "Sign with wallet"}
+                </Button>
+              ) : null}
               <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
                 Close review
               </Button>
             </DialogFooter>
+            {pending ? (
+              <p className="text-sm text-muted-foreground" role="status" aria-live="polite">
+                Confirm the transaction in your connected Testnet wallet. Closing this review
+                discards any response returned later.
+              </p>
+            ) : null}
           </section>
         )}
       </DialogContent>

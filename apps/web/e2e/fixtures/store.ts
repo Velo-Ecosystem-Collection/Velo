@@ -44,6 +44,7 @@ export type GasFixtureConfig = {
   session: GasFixtureSession;
   projectId: GasFixtureProjectId;
   scenario?: GasFixtureScenario;
+  walletId?: string;
 };
 
 export type GasFixtureCall = {
@@ -453,6 +454,8 @@ export class GasFixtureStore {
   private revision = 0;
   private callId = 0;
   private signTransactionCount = 0;
+  private submissionAttemptCount = 0;
+  private deferNextSigningRequest = false;
   private updateVersion = 0;
   private retiredProjectIds = new Set<GasFixtureProjectId>();
   private managedPolicyEnabled = this.config.scenario === "managed-allowlist-drift";
@@ -495,6 +498,10 @@ export class GasFixtureStore {
 
   getSignTransactionCount(): number {
     return this.signTransactionCount;
+  }
+
+  getSubmissionAttemptCount(): number {
+    return this.submissionAttemptCount;
   }
 
   getConnectionState() {
@@ -604,13 +611,19 @@ export class GasFixtureStore {
     return {
       address: session.address,
       identityType: connected ? ("classic" as const) : null,
-      walletId: connected ? "gas-e2e-wallet" : null,
+      walletId: connected ? (this.config.walletId ?? "gas-e2e-wallet") : null,
       walletName: connected ? "Simulated test wallet" : null,
       status: connected ? ("connected" as const) : ("disconnected" as const),
       error: null,
       errorCode: null,
       supportedWallets: connected
-        ? [{ id: "gas-e2e-wallet", name: "Simulated test wallet", isAvailable: true }]
+        ? [
+            {
+              id: this.config.walletId ?? "gas-e2e-wallet",
+              name: "Simulated test wallet",
+              isAvailable: true,
+            },
+          ]
         : [],
       staleAddress: null,
       passkeyAccounts: [],
@@ -629,7 +642,30 @@ export class GasFixtureStore {
 
   signTransaction(xdr: string) {
     this.signTransactionCount += 1;
-    return Promise.resolve(xdr);
+    const callId = this.record("action", "wallet/signTransaction", { xdr });
+    return new Promise<string>((resolve, reject) => {
+      if (!this.deferNextSigningRequest) {
+        this.updateCall(callId, "fulfilled");
+        resolve(`${xdr}-signed`);
+        return;
+      }
+
+      this.deferNextSigningRequest = false;
+      this.pending.set(callId, {
+        resolve: (value) => {
+          this.updateCall(callId, "fulfilled");
+          resolve(typeof value === "string" ? value : `${xdr}-signed`);
+        },
+        reject: (reason) => {
+          this.updateCall(callId, "rejected");
+          reject(reason);
+        },
+      });
+    });
+  }
+
+  deferNextSigning() {
+    this.deferNextSigningRequest = true;
   }
 
   signMessage(message: string) {
@@ -854,7 +890,11 @@ export class GasFixtureStore {
     this.notify();
   }
 
-  rejectNext(functionName?: string, message = "fixture completion rejected") {
+  rejectNext(
+    functionName?: string,
+    message = "fixture completion rejected",
+    code?: "WALLET_REJECTED" | "WALLET_STALE_SESSION" | "WALLET_NOT_CONNECTED",
+  ) {
     const call = [...this.calls, ...this.retiredCalls.values()].find(
       (candidate) =>
         candidate.status === "pending" &&
@@ -864,7 +904,7 @@ export class GasFixtureStore {
     if (!call) throw new Error(`No pending fixture call for ${functionName ?? "any function"}`);
     const completion = this.pending.get(call.id);
     this.pending.delete(call.id);
-    completion?.reject(new Error(message));
+    completion?.reject(code ? Object.assign(new Error(message), { code }) : new Error(message));
     this.retiredCalls.delete(call.id);
     this.notify();
   }
@@ -1195,6 +1235,11 @@ export class GasFixtureStore {
   }
 
   private defaultCompletion(call: GasFixtureCall): unknown {
+    if (call.functionName === "wallet/signTransaction") {
+      const args = call.args as { xdr: string };
+      return `${args.xdr}-signed`;
+    }
+
     if (call.functionName === "contract_ops/action:startTracking") {
       const tracker: ContractOpsFixtureTracker = {
         trackerId: "tracker-contractops-lifecycle",
@@ -1547,7 +1592,9 @@ export class GasFixtureStore {
   }
 
   private record(kind: GasFixtureCall["kind"], functionName: string, args: unknown): number {
+    if (functionName.toLowerCase().includes("submit")) this.submissionAttemptCount += 1;
     const supported = new Set([
+      "wallet/signTransaction",
       "projects/query:listByOwner",
       "users/query:getByWallet",
       "playground_projects/queries:getMyAccess",
@@ -1679,8 +1726,13 @@ export type GasFixtureBrowserApi = {
   simulateProvisioningCommit: () => void;
   resolveNext: (functionName?: string, value?: unknown) => void;
   rejectNext: (functionName?: string, message?: string) => void;
+  rejectSigning: (
+    code: "WALLET_REJECTED" | "WALLET_STALE_SESSION" | "WALLET_NOT_CONNECTED",
+  ) => void;
+  deferNextSigning: () => void;
   getCalls: () => GasFixtureCall[];
   getSignTransactionCount: () => number;
+  getSubmissionAttemptCount: () => number;
   getConfig: () => GasFixtureConfig;
 };
 
@@ -1701,8 +1753,12 @@ export function installGasFixtureBrowserApi(store: GasFixtureStore) {
     simulateProvisioningCommit: () => store.simulateProvisioningCommit(),
     resolveNext: (functionName, value) => store.resolveNext(functionName, value),
     rejectNext: (functionName, message) => store.rejectNext(functionName, message),
+    rejectSigning: (code) =>
+      store.rejectNext("wallet/signTransaction", "Wallet request rejected.", code),
+    deferNextSigning: () => store.deferNextSigning(),
     getCalls: () => store.getCalls(),
     getSignTransactionCount: () => store.getSignTransactionCount(),
+    getSubmissionAttemptCount: () => store.getSubmissionAttemptCount(),
     getConfig: () => store.getConfig(),
   };
 }

@@ -1,6 +1,10 @@
 /// <reference types="vite/client" />
 
 import { Keypair } from "@repo/stellar";
+import {
+  deriveContractCodeKey,
+  deriveContractInstanceKey,
+} from "@repo/stellar/contract-ops-ledger-keys";
 import { readTestnetContractOpsTtl } from "@repo/stellar/contract-ops-rpc";
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -85,6 +89,40 @@ async function createTrackedTarget(t: ReturnType<typeof convexTest>) {
 
 function setReading(result: TestnetContractOpsTtlResult) {
   vi.mocked(readTestnetContractOpsTtl).mockResolvedValue(result);
+}
+
+async function seedExtensionHash(t: ReturnType<typeof convexTest>) {
+  const target = await createTrackedTarget(t);
+  await t.run((ctx) =>
+    ctx.db.patch(target.trackerId, {
+      lastGoodInstance: STORED_OBSERVATION,
+      lastGoodCode: STORED_OBSERVATION,
+      warningEvaluation: {
+        policyRevision: 1,
+        instance: {
+          policyRevision: 1,
+          state: "active",
+          firstLowAt: OBSERVATION.observedAt,
+          lastLowAt: OBSERVATION.observedAt,
+        },
+      },
+    }),
+  );
+  return target;
+}
+
+function extensionArgs(
+  target: Awaited<ReturnType<typeof seedExtensionHash>>,
+  entryKind: "instance" | "code",
+) {
+  return {
+    projectId: target.projectId,
+    trackerId: target.trackerId,
+    contractId: CONTRACT_ID,
+    sourceAddress: OWNER,
+    network: "testnet" as const,
+    entryKind,
+  };
 }
 
 test("extension target authorization accepts owners and editors for either entry without a warning", async () => {
@@ -373,6 +411,268 @@ test("extension target authorization rejects foreign, inactive, changed, and mal
   );
   expect(await query(first.projectId, first.trackerId)).toEqual({ status: "unavailable" });
   expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+});
+
+test("live extension verification returns the selected fresh baseline and exact ledger key", async () => {
+  const t = convexTest(schema, modules);
+  const target = await seedExtensionHash(t);
+  const trackerBefore = await t.run((ctx) => ctx.db.get("contractOpsTrackers", target.trackerId));
+  const observedAt = Date.now();
+  const freshInstance = {
+    ...OBSERVATION,
+    observedLedger: 210,
+    liveUntilLedgerSeq: 270,
+    remainingLedgers: 60,
+    observedAt,
+  };
+  const freshCode = {
+    ...OBSERVATION,
+    observedLedger: 210,
+    liveUntilLedgerSeq: 280,
+    remainingLedgers: 70,
+    observedAt,
+  };
+  setReading({ ok: true, outcome: "success", instance: freshInstance, code: freshCode });
+
+  const instance = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(target, "instance"),
+  );
+  const code = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(target, "code"),
+  );
+
+  expect(instance).toMatchObject({
+    status: "verified",
+    entryKind: "instance",
+    ledgerKeyXdr: deriveContractInstanceKey(CONTRACT_ID).toXDR("base64"),
+    baseline: {
+      liveUntilLedgerSeq: freshInstance.liveUntilLedgerSeq,
+      observedLedger: freshInstance.observedLedger,
+      observedAt,
+      remainingLedgers: 60,
+      wasmHash: OBSERVATION.wasmHash,
+    },
+  });
+  expect(code).toMatchObject({
+    status: "verified",
+    entryKind: "code",
+    ledgerKeyXdr: deriveContractCodeKey(OBSERVATION.wasmHash).toXDR("base64"),
+    baseline: {
+      liveUntilLedgerSeq: freshCode.liveUntilLedgerSeq,
+      observedLedger: freshCode.observedLedger,
+      remainingLedgers: 70,
+      wasmHash: OBSERVATION.wasmHash,
+    },
+  });
+  expect(readTestnetContractOpsTtl).toHaveBeenCalledWith(CONTRACT_ID, {
+    rpcUrl: undefined,
+    expectedWasmHash: OBSERVATION.wasmHash,
+  });
+
+  const partialInstance = { ...freshInstance, observedLedger: 211, liveUntilLedgerSeq: 271 };
+  setReading({ ok: true, outcome: "instance_only", instance: partialInstance });
+  const verifiedPartialInstance = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(target, "instance"),
+  );
+  expect(verifiedPartialInstance).toMatchObject({
+    status: "verified",
+    entryKind: "instance",
+    baseline: { observedLedger: 211, remainingLedgers: 60 },
+  });
+
+  const partialCode = { ...freshCode, observedLedger: 212, liveUntilLedgerSeq: 282 };
+  setReading({ ok: true, outcome: "code_only", code: partialCode });
+  const verifiedPartialCode = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(target, "code"),
+  );
+  expect(verifiedPartialCode).toMatchObject({
+    status: "verified",
+    entryKind: "code",
+    baseline: { observedLedger: 212, remainingLedgers: 70 },
+  });
+
+  const tracker = await t.run((ctx) => ctx.db.get("contractOpsTrackers", target.trackerId));
+  expect(tracker).toEqual(trackerBefore);
+});
+
+test("live extension verification rejects missing pins, wrong entries, stale reads, and hash changes", async () => {
+  const t = convexTest(schema, modules);
+  const unseeded = await createTrackedTarget(t);
+  const unseededResult = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(unseeded, "instance"),
+  );
+  expect(unseededResult).toEqual({ status: "unavailable" });
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+
+  const target = await seedExtensionHash(t);
+  const args = extensionArgs(target, "code");
+  const wrongPin = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    { ...args, expectedWasmHash: "b".repeat(64) },
+  );
+  expect(wrongPin).toEqual({ status: "stale" });
+  expect(readTestnetContractOpsTtl).not.toHaveBeenCalled();
+
+  const now = Date.now();
+  setReading({
+    ok: true,
+    outcome: "instance_only",
+    instance: { ...OBSERVATION, observedLedger: 210, observedAt: now },
+  });
+  const unavailableCode = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    args,
+  );
+  expect(unavailableCode).toEqual({ status: "unavailable" });
+
+  setReading({
+    ok: true,
+    outcome: "code_only",
+    code: { ...OBSERVATION, observedLedger: 210, observedAt: now - 5 * 60_000 },
+  });
+  const staleCode = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    args,
+  );
+  expect(staleCode).toEqual({ status: "unavailable" });
+
+  setReading({ ok: false, reason: "wasm_hash_mismatch" });
+  const replaced = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(target, "instance"),
+  );
+  expect(replaced).toEqual({ status: "unavailable" });
+
+  setReading({ ok: true, outcome: "unsupported" });
+  const unsupported = await asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(target, "instance"),
+  );
+  expect(unsupported).toEqual({ status: "unsupported" });
+});
+
+test("live extension verification detects newer tracker observations during RPC", async () => {
+  const t = convexTest(schema, modules);
+  const target = await seedExtensionHash(t);
+  let releaseRead!: (result: TestnetContractOpsTtlResult) => void;
+  const pendingRead = new Promise<TestnetContractOpsTtlResult>((resolve) => {
+    releaseRead = resolve;
+  });
+  vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(pendingRead);
+
+  const pending = asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(target, "instance"),
+  );
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(1));
+  await t.run(async (ctx) => {
+    const tracker = await ctx.db.get("contractOpsTrackers", target.trackerId);
+    const link = await ctx.db.get("projectContracts", target.projectContractId);
+    if (!tracker || !link) throw new Error("Expected tracker and Registry link");
+    await ctx.db.patch(tracker._id, {
+      lastGoodInstance: { ...STORED_OBSERVATION, observedLedger: 220 },
+      lastGoodCode: { ...STORED_OBSERVATION, observedLedger: 220 },
+    });
+    expect(link.status).toBe("active");
+  });
+  releaseRead({
+    ok: true,
+    outcome: "success",
+    instance: { ...OBSERVATION, observedLedger: 215, remainingLedgers: 25, observedAt: Date.now() },
+    code: { ...OBSERVATION, observedLedger: 215, remainingLedgers: 25, observedAt: Date.now() },
+  });
+
+  await expect(pending).resolves.toEqual({ status: "stale" });
+});
+
+test("live extension verification rejects a link revision changed during RPC", async () => {
+  const t = convexTest(schema, modules);
+  const target = await seedExtensionHash(t);
+  let releaseRead!: (result: TestnetContractOpsTtlResult) => void;
+  const pendingRead = new Promise<TestnetContractOpsTtlResult>((resolve) => {
+    releaseRead = resolve;
+  });
+  vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(pendingRead);
+
+  const pending = asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(target, "instance"),
+  );
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(1));
+  await t.run(async (ctx) => {
+    const link = await ctx.db.get("projectContracts", target.projectContractId);
+    if (!link) throw new Error("Expected Registry link");
+    await ctx.db.patch(link._id, { updatedAt: link.updatedAt + 1 });
+  });
+  releaseRead({
+    ok: true,
+    outcome: "success",
+    instance: { ...OBSERVATION, observedLedger: 210, observedAt: Date.now() },
+    code: { ...OBSERVATION, observedLedger: 210, observedAt: Date.now() },
+  });
+
+  await expect(pending).resolves.toEqual({ status: "stale" });
+});
+
+test("live extension verification rechecks membership and tracker identity after RPC", async () => {
+  const t = convexTest(schema, modules);
+  const target = await seedExtensionHash(t);
+  const editor = Keypair.random().publicKey();
+  const membershipId = await t.run((ctx) =>
+    ctx.db.insert("projectMemberships", {
+      projectId: target.projectId,
+      walletAddress: editor,
+      role: "editor",
+      addedBy: OWNER,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }),
+  );
+  let releaseEditorRead!: (result: TestnetContractOpsTtlResult) => void;
+  const pendingEditorRead = new Promise<TestnetContractOpsTtlResult>((resolve) => {
+    releaseEditorRead = resolve;
+  });
+  vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(pendingEditorRead);
+  const editorArgs = { ...extensionArgs(target, "instance"), sourceAddress: editor };
+  const pendingEditor = asWallet(t, editor).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    editorArgs,
+  );
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(1));
+  await t.run((ctx) => ctx.db.delete(membershipId));
+  releaseEditorRead({
+    ok: true,
+    outcome: "success",
+    instance: { ...OBSERVATION, observedLedger: 210, observedAt: Date.now() },
+    code: { ...OBSERVATION, observedLedger: 210, observedAt: Date.now() },
+  });
+  await expect(pendingEditor).resolves.toEqual({ status: "unauthorized" });
+
+  vi.clearAllMocks();
+  const secondTarget = await seedExtensionHash(t);
+  let releaseRemovedRead!: (result: TestnetContractOpsTtlResult) => void;
+  const pendingRemovedRead = new Promise<TestnetContractOpsTtlResult>((resolve) => {
+    releaseRemovedRead = resolve;
+  });
+  vi.mocked(readTestnetContractOpsTtl).mockReturnValueOnce(pendingRemovedRead);
+  const pendingRemoved = asWallet(t, OWNER).action(
+    internal.contract_ops.action.verifyLiveExtensionTarget,
+    extensionArgs(secondTarget, "instance"),
+  );
+  await vi.waitFor(() => expect(readTestnetContractOpsTtl).toHaveBeenCalledTimes(1));
+  await t.run((ctx) => ctx.db.delete(secondTarget.trackerId));
+  releaseRemovedRead({
+    ok: true,
+    outcome: "success",
+    instance: { ...OBSERVATION, observedLedger: 210, observedAt: Date.now() },
+    code: { ...OBSERVATION, observedLedger: 210, observedAt: Date.now() },
+  });
+  await expect(pendingRemoved).resolves.toEqual({ status: "stale" });
 });
 
 test("tracking seeds paired observations and repeat tracking avoids another RPC", async () => {

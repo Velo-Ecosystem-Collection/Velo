@@ -16,7 +16,8 @@ export type TestnetContractOpsRpcFailureReason =
   | "wrong_network"
   | "timeout"
   | "rpc_unavailable"
-  | "malformed_response";
+  | "malformed_response"
+  | "wasm_hash_mismatch";
 
 export type TestnetContractOpsLedgerEntriesResult =
   | {
@@ -54,6 +55,8 @@ export type TestnetContractOpsRpcOptions = Readonly<{
   /** Injectable transport for deterministic tests and trusted server adapters. */
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
+  /** Require both executable reads to match a previously verified tracker hash. */
+  expectedWasmHash?: string;
 }>;
 
 type JsonRpcEnvelope = {
@@ -96,6 +99,10 @@ export async function readTestnetContractOpsTtl(
   contractId: string,
   options: TestnetContractOpsRpcOptions = {},
 ): Promise<TestnetContractOpsTtlResult> {
+  if (options.expectedWasmHash !== undefined && !/^[0-9a-f]{64}$/i.test(options.expectedWasmHash)) {
+    return { ok: false, reason: "invalid_configuration" };
+  }
+
   let instanceKey: xdr.LedgerKey;
   try {
     instanceKey = deriveContractInstanceKey(contractId);
@@ -115,6 +122,12 @@ export async function readTestnetContractOpsTtl(
     }
     if (discoveredExecutable.kind !== "wasm") {
       return { ok: true, outcome: "unavailable" };
+    }
+    if (
+      options.expectedWasmHash !== undefined &&
+      discoveredExecutable.wasmHash !== options.expectedWasmHash.toLowerCase()
+    ) {
+      return { ok: false, reason: "wasm_hash_mismatch" };
     }
 
     const codeKey = discoveredExecutable.codeKey;
@@ -137,6 +150,12 @@ export async function readTestnetContractOpsTtl(
     }
     if (executable.kind !== "wasm") {
       return { ok: true, outcome: "unavailable" };
+    }
+    if (
+      options.expectedWasmHash !== undefined &&
+      executable.wasmHash !== options.expectedWasmHash.toLowerCase()
+    ) {
+      return { ok: false, reason: "wasm_hash_mismatch" };
     }
 
     const observedAt = Date.now();

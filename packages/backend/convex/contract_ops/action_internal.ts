@@ -62,6 +62,8 @@ const extensionTargetResultValidator = v.union(
     projectContractId: v.id("projectContracts"),
     projectContractUpdatedAt: v.number(),
     contractId: v.string(),
+    lastGoodInstance: v.optional(contractOpsObservationValidator),
+    lastGoodCode: v.optional(contractOpsObservationValidator),
     sourceAddress: v.string(),
     network: v.literal("testnet"),
     entryKind: v.union(v.literal("instance"), v.literal("code")),
@@ -244,6 +246,10 @@ export const authorizeExtensionTarget = internalQuery({
       projectContractId: target.link._id,
       projectContractUpdatedAt: target.link.updatedAt,
       contractId,
+      ...(target.tracker.lastGoodInstance
+        ? { lastGoodInstance: target.tracker.lastGoodInstance }
+        : {}),
+      ...(target.tracker.lastGoodCode ? { lastGoodCode: target.tracker.lastGoodCode } : {}),
       sourceAddress: access.address,
       network: "testnet" as const,
       entryKind: args.entryKind,

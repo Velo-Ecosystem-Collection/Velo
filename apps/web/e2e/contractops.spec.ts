@@ -5,6 +5,11 @@ import type { GasFixtureBrowserApi, GasFixtureConfig } from "./fixtures/store";
 const FIXTURE_STORAGE_KEY = "velo:e2e:gas-fixture";
 const ownerProjectUrl = "/projects/project-gas-owner/contractops";
 const memberProjectUrl = "/projects/project-gas-member/contractops";
+const prepareExtensionName = "contract_ops/action:prepareExtension";
+const contractId = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+const wasmHash = "a".repeat(64);
+const ownerAddress = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+const editorAddress = "GDJI5PQTBNDY3RHOV7WXGOMAL2S54WQRS6ZOKHOE7BNMFO7GCAH7TR5R";
 
 declare global {
   interface Window {
@@ -31,6 +36,34 @@ async function fixtureCalls(page: Page) {
 
 async function fixtureCallCount(page: Page, functionName: string) {
   return (await fixtureCalls(page)).filter((call) => call.functionName === functionName).length;
+}
+
+function preparedExtension(entryKind: "instance" | "code", sourceAddress: string) {
+  return {
+    status: "prepared",
+    preparationId: "contractops-extension-preparation-e2e",
+    preparedHash: "c".repeat(64),
+    expiresAt: Date.parse("2026-09-16T12:02:00.000Z"),
+    unsignedXdr: "unsigned-testnet-envelope",
+    review: {
+      network: "testnet",
+      contractId,
+      entryKind,
+      sourceAddress,
+      baseline: {
+        liveUntilLedgerSeq: 1_010_000,
+        observedLedger: 1_000_000,
+        observedAt: Date.parse("2026-09-16T12:00:00.000Z"),
+        remainingLedgers: 10_000,
+        wasmHash,
+      },
+      extendTo: 12_000,
+      simulationLedger: 1_000_012,
+      inclusionFeeStroops: 100,
+      resourceFeeStroops: "180000",
+      totalFeeStroops: 180_100,
+    },
+  };
 }
 
 test.describe("ContractOps project route", () => {
@@ -110,6 +143,7 @@ test.describe("ContractOps project route", () => {
     await expect(page.getByLabel("Active Registry link")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Refresh/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Untrack contract/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Review extension" })).toHaveCount(0);
     await expect(
       page.getByText("Warn when remaining TTL is at or below 20,000 ledgers."),
     ).toBeVisible();
@@ -124,6 +158,163 @@ test.describe("ContractOps project route", () => {
     await expect(
       firstTracker.getByRole("region", { name: "WASM code" }).getByText("Low TTL warning"),
     ).toHaveCount(1);
+  });
+
+  test("lets an owner review instance and code extension preparations without signing or submitting", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    const instanceReviewButton = instance.getByRole("button", { name: "Review extension" });
+    await instanceReviewButton.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog");
+    await expect(
+      dialog.getByRole("heading", { name: "Review contract instance extension" }),
+    ).toBeVisible();
+    await dialog.getByLabel("Requested lifetime in ledgers").fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await expect(dialog.getByRole("status")).toContainText("Reading the entry");
+
+    const instanceCall = (await fixtureCalls(page)).find(
+      (call) => call.functionName === prepareExtensionName,
+    );
+    expect(instanceCall?.args).toMatchObject({
+      projectId: "project-gas-owner",
+      trackerId: "tracker-project-gas-owner-0",
+      contractId,
+      sourceAddress: ownerAddress,
+      network: "testnet",
+      entryKind: "instance",
+      expectedWasmHash: wasmHash,
+      extendTo: 12_000,
+    });
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("instance", ownerAddress),
+    });
+    await expect(dialog.getByText("10,000 ledgers")).toBeVisible();
+    await expect(dialog.getByText("180,100 stroops")).toBeVisible();
+    await expect(dialog.getByText("0.0180100 XLM")).toBeVisible();
+    await dialog.getByRole("button", { name: "Close review" }).click();
+
+    const code = page.getByRole("region", { name: "WASM code" }).first();
+    await code.getByRole("button", { name: "Review extension" }).click();
+    await page.getByRole("dialog").getByLabel("Requested lifetime in ledgers").fill("12000");
+    await page.getByRole("dialog").getByRole("button", { name: "Prepare review" }).click();
+    const codeCall = (await fixtureCalls(page)).filter(
+      (call) => call.functionName === prepareExtensionName,
+    )[1];
+    expect(codeCall?.args).toMatchObject({ entryKind: "code", expectedWasmHash: wasmHash });
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("code", ownerAddress),
+    });
+    const codeDialog = page.getByRole("dialog");
+    await expect(codeDialog.getByText(wasmHash)).toBeVisible();
+    await expect(codeDialog.getByText("Review expires at UTC")).toBeVisible();
+    await page.clock.fastForward(121_000);
+    await expect(
+      codeDialog.getByText("This review expired. Prepare a new review before continuing."),
+    ).toBeVisible();
+    await expect(codeDialog.getByRole("button", { name: "Prepare again" })).toBeVisible();
+
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSignTransactionCount())).toBe(0);
+    expect(
+      (await fixtureCalls(page)).filter((call) => /submit/i.test(call.functionName)),
+    ).toHaveLength(0);
+  });
+
+  test("lets an editor prepare review and handles invalid input and stale responses", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "editor", projectId: "project-gas-owner" });
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    await instance.getByRole("button", { name: "Review extension" }).click();
+    const dialog = page.getByRole("dialog");
+    const lifetime = dialog.getByLabel("Requested lifetime in ledgers");
+    await lifetime.fill("4294967296");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("1 to 4,294,967,295");
+    expect(await fixtureCallCount(page, prepareExtensionName)).toBe(0);
+
+    await lifetime.fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, { status: "stale" }),
+      prepareExtensionName,
+    );
+    await expect(dialog.getByRole("alert")).toContainText("entry changed or its baseline expired");
+    const call = (await fixtureCalls(page)).find(
+      (candidate) => candidate.functionName === prepareExtensionName,
+    );
+    expect(call?.args).toMatchObject({ sourceAddress: editorAddress, entryKind: "instance" });
+
+    await lifetime.fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("instance", editorAddress),
+    });
+    await expect(dialog.getByText("12,000 ledgers")).toBeVisible();
+    await dialog.getByRole("button", { name: "Close review" }).click();
+
+    const code = page.getByRole("region", { name: "WASM code" }).first();
+    await code.getByRole("button", { name: "Review extension" }).click();
+    const codeDialog = page.getByRole("dialog");
+    await codeDialog.getByLabel("Requested lifetime in ledgers").fill("12000");
+    await codeDialog.getByRole("button", { name: "Prepare review" }).click();
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("code", editorAddress),
+    });
+    await expect(codeDialog.getByText(wasmHash)).toBeVisible();
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSignTransactionCount())).toBe(0);
+  });
+
+  test("discards a preparation response after the member cancels", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    await instance.getByRole("button", { name: "Review extension" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Requested lifetime in ledgers").fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await expect(dialog.getByRole("button", { name: "Preparing review…" })).toBeDisabled();
+    expect(await fixtureCallCount(page, prepareExtensionName)).toBe(1);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("instance", ownerAddress),
+    });
+
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSignTransactionCount())).toBe(0);
+  });
+
+  test("sanitizes a rejected extension preparation", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    await instance.getByRole("button", { name: "Review extension" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Requested lifetime in ledgers").fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await page.evaluate(({ name, message }) => window.__veloGasE2E?.rejectNext(name, message), {
+      name: prepareExtensionName,
+      message: "provider response with secret-looking text",
+    });
+
+    const alert = dialog.getByRole("alert");
+    await expect(alert).toContainText("The review could not be prepared");
+    await expect(alert).not.toContainText("provider response with secret-looking text");
   });
 
   test("saves and clears an integer TTL threshold with validation and pending feedback", async ({

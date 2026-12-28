@@ -139,7 +139,7 @@ type ContractOpsWarningSettings = Record<
 >;
 
 const OWNER_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-const EDITOR_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHG";
+const EDITOR_ADDRESS = "GDJI5PQTBNDY3RHOV7WXGOMAL2S54WQRS6ZOKHOE7BNMFO7GCAH7TR5R";
 const VIEWER_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHH";
 const NONMEMBER_ADDRESS = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHJ";
 
@@ -452,6 +452,7 @@ export class GasFixtureStore {
   private readonly calls: GasFixtureCall[] = [];
   private revision = 0;
   private callId = 0;
+  private signTransactionCount = 0;
   private updateVersion = 0;
   private retiredProjectIds = new Set<GasFixtureProjectId>();
   private managedPolicyEnabled = this.config.scenario === "managed-allowlist-drift";
@@ -492,6 +493,10 @@ export class GasFixtureStore {
     return clone(this.calls);
   }
 
+  getSignTransactionCount(): number {
+    return this.signTransactionCount;
+  }
+
   getConnectionState() {
     return {
       isWebSocketConnected: this.isConnected,
@@ -509,6 +514,7 @@ export class GasFixtureStore {
     };
     this.isConnected = this.config.session !== "disconnected";
     this.connectionCount = 1;
+    this.signTransactionCount = 0;
     this.updateVersion = 0;
     this.retiredProjectIds.clear();
     this.managedPolicyEnabled = this.config.scenario === "managed-allowlist-drift";
@@ -597,6 +603,7 @@ export class GasFixtureStore {
     const connected = session.address !== null;
     return {
       address: session.address,
+      identityType: connected ? ("classic" as const) : null,
       walletId: connected ? "gas-e2e-wallet" : null,
       walletName: connected ? "Simulated test wallet" : null,
       status: connected ? ("connected" as const) : ("disconnected" as const),
@@ -621,6 +628,7 @@ export class GasFixtureStore {
   }
 
   signTransaction(xdr: string) {
+    this.signTransactionCount += 1;
     return Promise.resolve(xdr);
   }
 
@@ -1549,6 +1557,7 @@ export class GasFixtureStore {
       "contract_ops/query:listByProject",
       "contract_ops/action:startTracking",
       "contract_ops/action:refresh",
+      "contract_ops/action:prepareExtension",
       "contract_ops/mutation:stopTracking",
       "contract_ops/mutation:updateWarningSettings",
       "projects/query:listApiKeys",
@@ -1671,6 +1680,7 @@ export type GasFixtureBrowserApi = {
   resolveNext: (functionName?: string, value?: unknown) => void;
   rejectNext: (functionName?: string, message?: string) => void;
   getCalls: () => GasFixtureCall[];
+  getSignTransactionCount: () => number;
   getConfig: () => GasFixtureConfig;
 };
 
@@ -1692,6 +1702,7 @@ export function installGasFixtureBrowserApi(store: GasFixtureStore) {
     resolveNext: (functionName, value) => store.resolveNext(functionName, value),
     rejectNext: (functionName, message) => store.rejectNext(functionName, message),
     getCalls: () => store.getCalls(),
+    getSignTransactionCount: () => store.getSignTransactionCount(),
     getConfig: () => store.getConfig(),
   };
 }

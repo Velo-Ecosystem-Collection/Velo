@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { BASE_FEE, Keypair, Networks, xdr } from "@stellar/stellar-sdk";
+import {
+  BASE_FEE,
+  Keypair,
+  Networks,
+  SorobanDataBuilder,
+  Transaction,
+  xdr,
+} from "@stellar/stellar-sdk";
 
 import {
   buildTestnetContractOpsExtension,
   CONTRACT_OPS_EXTENSION_FRESHNESS_MS,
+  simulateTestnetContractOpsExtension,
   type TestnetContractOpsExtensionTarget,
 } from "./contract-ops-extension.ts";
 import { deriveContractCodeKey, deriveContractInstanceKey } from "./contract-ops-ledger-keys.ts";
@@ -121,6 +129,67 @@ function rpcFetch(options: {
   return fetcher;
 }
 
+function simulationData(
+  key: xdr.LedgerKey = INSTANCE_KEY,
+  resourceFee = 12_345,
+  additionalReadOnly: xdr.LedgerKey[] = [],
+  readWrite: xdr.LedgerKey[] = [],
+) {
+  return new SorobanDataBuilder()
+    .setFootprint([key, ...additionalReadOnly], readWrite)
+    .setResourceFee(resourceFee)
+    .build();
+}
+
+function simulationFetch(options: {
+  passphrase?: string;
+  latestLedger?: number;
+  simulationLedger?: number;
+  minResourceFee?: string;
+  transactionDataXdr?: string;
+  restorePreamble?: unknown;
+  simulationError?: string;
+  requests?: string[];
+  hangOnSimulation?: boolean;
+}) {
+  const fetcher = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const request = JSON.parse(String(init?.body)) as { method: string };
+    options.requests?.push(request.method);
+    if (request.method === "getNetwork") {
+      return response({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { passphrase: options.passphrase ?? Networks.TESTNET },
+      });
+    }
+    if (request.method === "getLedgerEntries") {
+      return response({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          latestLedger: options.latestLedger ?? LATEST_LEDGER,
+          entries: [accountRow(), archivalRow()],
+        },
+      });
+    }
+    if (options.hangOnSimulation) return new Promise<Response>(() => {});
+    return response({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        latestLedger: options.simulationLedger ?? LATEST_LEDGER + 1,
+        transactionData: options.transactionDataXdr ?? simulationData().toXDR("base64"),
+        minResourceFee: options.minResourceFee ?? "12345",
+        ...(options.restorePreamble === undefined
+          ? {}
+          : { restorePreamble: options.restorePreamble }),
+        ...(options.simulationError === undefined ? {} : { error: options.simulationError }),
+      },
+    });
+  }) as typeof fetch;
+  return fetcher;
+}
+
 test("builds one unsigned instance extension with the verified read-only footprint", async () => {
   const requests: string[] = [];
   const result = await buildTestnetContractOpsExtension(target(), 100_001, {
@@ -130,6 +199,7 @@ test("builds one unsigned instance extension with the verified read-only footpri
 
   assert.equal(result.ok, true);
   if (!result.ok) return;
+  assert.deepEqual(Object.keys(result).sort(), ["expiresAt", "ok", "unsignedXdr"]);
   assert.deepEqual(requests, ["getNetwork", "getLedgerEntries"]);
 
   const envelope = xdr.TransactionEnvelope.fromXDR(result.unsignedXdr, "base64").v1();
@@ -318,4 +388,166 @@ test("rejects a latest-ledger regression and an expiry that elapses during the R
     now: () => (clockReads++ === 0 ? NOW : NOW + 2_000),
   });
   assert.deepEqual(result, { ok: false, reason: "expired_during_build" });
+});
+
+test("simulates an instance extension and returns a fee-accurate unsigned review envelope", async () => {
+  const requests: string[] = [];
+  const result = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ requests }),
+    now: () => NOW,
+  });
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(requests, [
+    "getNetwork",
+    "getLedgerEntries",
+    "getNetwork",
+    "simulateTransaction",
+  ]);
+  assert.equal(result.preparedHash.length, 64);
+  assert.equal(
+    new Transaction(result.unsignedXdr, Networks.TESTNET).hash().toString("hex"),
+    result.preparedHash,
+  );
+  assert.equal(result.review.network, "testnet");
+  assert.equal(result.review.contractId, CONTRACT_ID);
+  assert.equal(result.review.entryKind, "instance");
+  assert.equal(result.review.sourceAddress, SOURCE);
+  assert.equal(result.review.extendTo, 100_001);
+  assert.equal(result.review.simulationLedger, LATEST_LEDGER + 1);
+  assert.equal(result.review.inclusionFeeStroops, Number(BASE_FEE));
+  assert.equal(result.review.resourceFeeStroops, "12345");
+  assert.equal(result.review.totalFeeStroops, 12_445);
+
+  const envelope = xdr.TransactionEnvelope.fromXDR(result.unsignedXdr, "base64").v1();
+  const transaction = envelope.tx();
+  assert.equal(transaction.seqNum().toString(), "9007199254740994");
+  assert.equal(transaction.fee(), 12_445);
+  assert.equal(envelope.signatures().length, 0);
+  assert.equal(transaction.operations().length, 1);
+  assert.equal(transaction.operations()[0]?.body().switch().name, "extendFootprintTtl");
+  assert.equal(
+    transaction.ext().sorobanData().resources().footprint().readOnly()[0]?.toXDR("base64"),
+    INSTANCE_KEY.toXDR("base64"),
+  );
+  assert.equal(transaction.ext().sorobanData().resources().footprint().readWrite().length, 0);
+});
+
+test("simulates the verified WASM key and rejects a changed simulation footprint", async () => {
+  const codeResult = await simulateTestnetContractOpsExtension(target("code"), 100_001, {
+    fetch: simulationFetch({ transactionDataXdr: simulationData(CODE_KEY).toXDR("base64") }),
+    now: () => NOW,
+  });
+  assert.equal(codeResult.ok, true, JSON.stringify(codeResult));
+  if (codeResult.ok) {
+    const tx = xdr.TransactionEnvelope.fromXDR(codeResult.unsignedXdr, "base64").v1().tx();
+    assert.equal(
+      tx.ext().sorobanData().resources().footprint().readOnly()[0]?.toXDR("base64"),
+      CODE_KEY.toXDR("base64"),
+    );
+  }
+
+  const altered = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ transactionDataXdr: simulationData(CODE_KEY).toXDR("base64") }),
+    now: () => NOW,
+  });
+  assert.deepEqual(altered, { ok: false, reason: "invalid_simulation" });
+});
+
+test("rejects simulation errors, restoration requests, malformed XDR, and invalid or mismatched fees", async () => {
+  const restore = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ restorePreamble: {} }),
+    now: () => NOW,
+  });
+  assert.deepEqual(restore, { ok: false, reason: "invalid_simulation" });
+
+  const failed = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ simulationError: "private provider details" }),
+    now: () => NOW,
+  });
+  assert.deepEqual(failed, { ok: false, reason: "simulation_failed" });
+
+  const malformed = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ transactionDataXdr: "invalid-xdr" }),
+    now: () => NOW,
+  });
+  assert.deepEqual(malformed, { ok: false, reason: "invalid_simulation" });
+
+  for (const minResourceFee of ["0", "01", "-1", "12345.0", "9223372036854775808"]) {
+    const invalidFee = await simulateTestnetContractOpsExtension(target(), 100_001, {
+      fetch: simulationFetch({ minResourceFee }),
+      now: () => NOW,
+    });
+    assert.deepEqual(invalidFee, { ok: false, reason: "invalid_simulation_fee" });
+  }
+
+  const mismatchedFee = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ minResourceFee: "12346" }),
+    now: () => NOW,
+  });
+  assert.deepEqual(mismatchedFee, { ok: false, reason: "invalid_simulation_fee" });
+
+  const overflow = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({
+      minResourceFee: "4294967196",
+      transactionDataXdr: simulationData(INSTANCE_KEY, 4_294_967_196).toXDR("base64"),
+    }),
+    now: () => NOW,
+  });
+  assert.deepEqual(overflow, { ok: false, reason: "fee_overflow" });
+});
+
+test("rejects extra read-only keys and any read-write footprint in simulation data", async () => {
+  const extraKey = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({
+      transactionDataXdr: simulationData(INSTANCE_KEY, 12_345, [CODE_KEY]).toXDR("base64"),
+    }),
+    now: () => NOW,
+  });
+  assert.deepEqual(extraKey, { ok: false, reason: "invalid_simulation" });
+
+  const readWriteKey = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({
+      transactionDataXdr: simulationData(INSTANCE_KEY, 12_345, [], [CODE_KEY]).toXDR("base64"),
+    }),
+    now: () => NOW,
+  });
+  assert.deepEqual(readWriteKey, { ok: false, reason: "invalid_simulation" });
+});
+
+test("rejects wrong networks, stale or expired simulation ledgers, and a simulation timeout", async () => {
+  const wrongNetwork = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ passphrase: Networks.PUBLIC }),
+    now: () => NOW,
+  });
+  assert.deepEqual(wrongNetwork, { ok: false, reason: "wrong_network" });
+
+  const regressed = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ simulationLedger: LATEST_LEDGER - 1 }),
+    now: () => NOW,
+  });
+  assert.deepEqual(regressed, { ok: false, reason: "ledger_regression" });
+
+  const expired = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ simulationLedger: target().baseline.liveUntilLedgerSeq }),
+    now: () => NOW,
+  });
+  assert.deepEqual(expired, { ok: false, reason: "entry_expired" });
+
+  const timeout = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({ hangOnSimulation: true }),
+    timeoutMs: 20,
+    now: () => NOW,
+  });
+  assert.deepEqual(timeout, { ok: false, reason: "timeout" });
+});
+
+test("rejects a baseline that expires while simulation is in flight", async () => {
+  let clockReads = 0;
+  const result = await simulateTestnetContractOpsExtension(target(), 100_001, {
+    fetch: simulationFetch({}),
+    now: () => (clockReads++ < 2 ? NOW : NOW + CONTRACT_OPS_EXTENSION_FRESHNESS_MS),
+  });
+  assert.deepEqual(result, { ok: false, reason: "expired_during_simulation" });
 });

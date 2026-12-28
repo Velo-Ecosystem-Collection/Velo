@@ -5,6 +5,7 @@ import {
   Networks,
   Operation,
   SorobanDataBuilder,
+  Transaction,
   TransactionBuilder,
   xdr,
 } from "@stellar/stellar-sdk";
@@ -12,6 +13,8 @@ import {
 import { deriveContractCodeKey, deriveContractInstanceKey } from "./contract-ops-ledger-keys.ts";
 import {
   readTestnetContractOpsLedgerEntries,
+  simulateTestnetContractOpsTransaction,
+  TESTNET_CONTRACT_OPS_RPC_TIMEOUT_MS,
   type TestnetContractOpsRpcFailureReason,
   type TestnetContractOpsRpcOptions,
 } from "./contract-ops-rpc.ts";
@@ -51,6 +54,15 @@ export type TestnetContractOpsExtensionFailureReason =
   | "target_exceeds_network_limit"
   | "expired_during_build";
 
+export type TestnetContractOpsExtensionSimulationFailureReason =
+  | TestnetContractOpsExtensionFailureReason
+  | "simulation_failed"
+  | "invalid_simulation"
+  | "invalid_simulation_fee"
+  | "fee_overflow"
+  | "transaction_validation_failed"
+  | "expired_during_simulation";
+
 export type TestnetContractOpsExtensionResult =
   | Readonly<{ ok: true; unsignedXdr: string; expiresAt: number }>
   | Readonly<{ ok: false; reason: TestnetContractOpsExtensionFailureReason }>;
@@ -58,12 +70,146 @@ export type TestnetContractOpsExtensionResult =
 export type TestnetContractOpsExtensionOptions = TestnetContractOpsRpcOptions &
   Readonly<{ now?: () => number }>;
 
+export type TestnetContractOpsExtensionReview = Readonly<{
+  network: "testnet";
+  contractId: string;
+  entryKind: "instance" | "code";
+  sourceAddress: string;
+  baseline: TestnetContractOpsExtensionTarget["baseline"];
+  extendTo: number;
+  simulationLedger: number;
+  inclusionFeeStroops: number;
+  resourceFeeStroops: string;
+  totalFeeStroops: number;
+}>;
+
+export type TestnetContractOpsExtensionSimulationResult =
+  | Readonly<{
+      ok: true;
+      unsignedXdr: string;
+      preparedHash: string;
+      expiresAt: number;
+      review: TestnetContractOpsExtensionReview;
+    }>
+  | Readonly<{ ok: false; reason: TestnetContractOpsExtensionSimulationFailureReason }>;
+
+type BuiltTestnetContractOpsExtensionResult =
+  | Readonly<{ ok: true; unsignedXdr: string; expiresAt: number; builtAtLedger: number }>
+  | Readonly<{ ok: false; reason: TestnetContractOpsExtensionFailureReason }>;
+
 /** Build an unsigned Testnet transaction that extends exactly one verified ContractOps entry. */
 export async function buildTestnetContractOpsExtension(
   target: TestnetContractOpsExtensionTarget,
   extendTo: number,
   options: TestnetContractOpsExtensionOptions = {},
 ): Promise<TestnetContractOpsExtensionResult> {
+  const result = await buildValidatedTestnetContractOpsExtension(target, extendTo, options);
+  if (!result.ok) return result;
+  return { ok: true, unsignedXdr: result.unsignedXdr, expiresAt: result.expiresAt };
+}
+
+/** Simulate and validate an unsigned Testnet extension before exposing wallet review data. */
+export async function simulateTestnetContractOpsExtension(
+  target: TestnetContractOpsExtensionTarget,
+  extendTo: number,
+  options: TestnetContractOpsExtensionOptions = {},
+): Promise<TestnetContractOpsExtensionSimulationResult> {
+  const startedAt = Date.now();
+  const timeoutMs = options.timeoutMs ?? TESTNET_CONTRACT_OPS_RPC_TIMEOUT_MS;
+  const rpcOptions = { ...options, timeoutMs };
+  const built = await buildValidatedTestnetContractOpsExtension(target, extendTo, rpcOptions);
+  if (!built.ok) return built;
+
+  const remainingTimeoutMs = timeoutMs - (Date.now() - startedAt);
+  if (remainingTimeoutMs <= 0) {
+    return { ok: false, reason: "timeout" };
+  }
+
+  const simulation = await simulateTestnetContractOpsTransaction(built.unsignedXdr, {
+    ...rpcOptions,
+    timeoutMs: remainingTimeoutMs,
+  });
+  if (!simulation.ok) return simulation;
+  if (
+    simulation.latestLedger < built.builtAtLedger ||
+    simulation.latestLedger < target.baseline.observedLedger
+  ) {
+    return { ok: false, reason: "ledger_regression" };
+  }
+  if (simulation.latestLedger >= target.baseline.liveUntilLedgerSeq) {
+    return { ok: false, reason: "entry_expired" };
+  }
+  if (simulation.hasRestorePreamble) return { ok: false, reason: "invalid_simulation" };
+
+  const resourceFee = parseResourceFee(simulation.minResourceFee);
+  if (!resourceFee.ok) return resourceFee;
+
+  let simulatedData: xdr.SorobanTransactionData;
+  try {
+    simulatedData = xdr.SorobanTransactionData.fromXDR(simulation.transactionDataXdr, "base64");
+    if (simulatedData.toXDR("base64") !== simulation.transactionDataXdr) {
+      return { ok: false, reason: "invalid_simulation" };
+    }
+  } catch {
+    return { ok: false, reason: "invalid_simulation" };
+  }
+  if (!hasExactExtensionFootprint(simulatedData, target)) {
+    return { ok: false, reason: "invalid_simulation" };
+  }
+  if (simulatedData.resourceFee().toString() !== resourceFee.value.toString()) {
+    return { ok: false, reason: "invalid_simulation_fee" };
+  }
+
+  const inclusionFee = BigInt(BASE_FEE);
+  const totalFee = inclusionFee + resourceFee.value;
+  if (totalFee > BigInt(MAX_UINT32)) return { ok: false, reason: "fee_overflow" };
+
+  const now = options.now ?? Date.now;
+  const expiresAt = Math.floor(built.expiresAt / 1_000) * 1_000;
+  if (expiresAt <= Math.floor(now() / 1_000) * 1_000) {
+    return { ok: false, reason: "expired_during_simulation" };
+  }
+
+  let transaction: Transaction;
+  try {
+    const unsignedTransaction = new Transaction(built.unsignedXdr, Networks.TESTNET);
+    transaction = TransactionBuilder.cloneFrom(unsignedTransaction, {
+      fee: BASE_FEE,
+      sorobanData: simulatedData,
+      networkPassphrase: Networks.TESTNET,
+    }).build();
+  } catch {
+    return { ok: false, reason: "transaction_validation_failed" };
+  }
+  if (!isValidPreparedExtension(transaction, target, extendTo, built, simulatedData, totalFee)) {
+    return { ok: false, reason: "transaction_validation_failed" };
+  }
+
+  return {
+    ok: true,
+    unsignedXdr: transaction.toXDR(),
+    preparedHash: transaction.hash().toString("hex"),
+    expiresAt,
+    review: {
+      network: "testnet",
+      contractId: assertValidContractId(target.contractId),
+      entryKind: target.entryKind,
+      sourceAddress: assertValidPublicKey(target.sourceAddress),
+      baseline: target.baseline,
+      extendTo,
+      simulationLedger: simulation.latestLedger,
+      inclusionFeeStroops: Number(inclusionFee),
+      resourceFeeStroops: resourceFee.value.toString(),
+      totalFeeStroops: Number(totalFee),
+    },
+  };
+}
+
+async function buildValidatedTestnetContractOpsExtension(
+  target: TestnetContractOpsExtensionTarget,
+  extendTo: number,
+  options: TestnetContractOpsExtensionOptions = {},
+): Promise<BuiltTestnetContractOpsExtensionResult> {
   const now = options.now ?? Date.now;
   const initialNow = now();
   const validated = validateTarget(target, extendTo, initialNow);
@@ -146,7 +292,12 @@ export async function buildTestnetContractOpsExtension(
       .setSorobanData(new SorobanDataBuilder().setFootprint([validated.ledgerKey], []).build())
       .addOperation(Operation.extendFootprintTtl({ extendTo }))
       .build();
-    return { ok: true, unsignedXdr: transaction.toXDR(), expiresAt: maxTime * 1_000 };
+    return {
+      ok: true,
+      unsignedXdr: transaction.toXDR(),
+      expiresAt: maxTime * 1_000,
+      builtAtLedger: ledger.latestLedger,
+    };
   } catch {
     return { ok: false, reason: "invalid_target" };
   }
@@ -219,6 +370,90 @@ function validateTarget(
     return { ok: false, reason: "target_not_increased" };
   }
   return { ok: true, sourceAddress, ledgerKey, baseline };
+}
+
+function parseResourceFee(
+  value: string,
+): { ok: true; value: bigint } | { ok: false; reason: "invalid_simulation_fee" } {
+  if (value.length > 19 || !/^[1-9][0-9]*$/.test(value)) {
+    return { ok: false, reason: "invalid_simulation_fee" };
+  }
+  try {
+    const fee = BigInt(value);
+    if (fee > MAX_INT64) return { ok: false, reason: "invalid_simulation_fee" };
+    return { ok: true, value: fee };
+  } catch {
+    return { ok: false, reason: "invalid_simulation_fee" };
+  }
+}
+
+function hasExactExtensionFootprint(
+  data: xdr.SorobanTransactionData,
+  target: TestnetContractOpsExtensionTarget,
+): boolean {
+  try {
+    const expectedKey =
+      target.entryKind === "instance"
+        ? deriveContractInstanceKey(target.contractId)
+        : deriveContractCodeKey(target.baseline.wasmHash);
+    const footprint = data.resources().footprint();
+    if (footprint.readOnly().length !== 1 || footprint.readWrite().length !== 0) return false;
+    if (footprint.readOnly()[0]?.toXDR("base64") !== expectedKey.toXDR("base64")) return false;
+
+    const extension = data.ext();
+    return (
+      extension.switch() === 0 || extension.resourceExt().archivedSorobanEntries().length === 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isValidPreparedExtension(
+  transaction: Transaction,
+  target: TestnetContractOpsExtensionTarget,
+  extendTo: number,
+  built: Extract<BuiltTestnetContractOpsExtensionResult, { ok: true }>,
+  simulatedData: xdr.SorobanTransactionData,
+  expectedFee: bigint,
+): boolean {
+  try {
+    const envelope = xdr.TransactionEnvelope.fromXDR(transaction.toXDR(), "base64");
+    if (envelope.switch().name !== "envelopeTypeTx") return false;
+    const v1 = envelope.v1();
+    const tx = v1.tx();
+    if (v1.signatures().length !== 0) return false;
+    if (transaction.networkPassphrase !== Networks.TESTNET) return false;
+    if (transaction.source !== assertValidPublicKey(target.sourceAddress)) return false;
+    if (transaction.sequence !== new Transaction(built.unsignedXdr, Networks.TESTNET).sequence) {
+      return false;
+    }
+    if (transaction.fee !== expectedFee.toString()) return false;
+    if (
+      transaction.timeBounds?.minTime !== "0" ||
+      transaction.timeBounds.maxTime !== Math.floor(built.expiresAt / 1_000).toString()
+    ) {
+      return false;
+    }
+    if (tx.memo().switch().name !== "memoNone") return false;
+    if (tx.operations().length !== 1) return false;
+
+    const operation = tx.operations()[0];
+    if (!operation) return false;
+    const operationSource = operation.sourceAccount();
+    if (operationSource !== undefined && operationSource !== null) return false;
+    if (
+      operation.body().switch().name !== "extendFootprintTtl" ||
+      operation.body().extendFootprintTtlOp().extendTo() !== extendTo
+    ) {
+      return false;
+    }
+
+    const sorobanData = tx.ext().sorobanData();
+    return sorobanData.toXDR("base64") === simulatedData.toXDR("base64");
+  } catch {
+    return false;
+  }
 }
 
 function findUniqueEntry(

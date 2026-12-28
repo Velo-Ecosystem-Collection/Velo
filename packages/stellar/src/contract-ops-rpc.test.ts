@@ -6,6 +6,7 @@ import { Networks, xdr } from "@stellar/stellar-sdk";
 import { deriveContractInstanceKey } from "./contract-ops-ledger-keys.ts";
 import {
   readTestnetContractOpsLedgerEntries,
+  simulateTestnetContractOpsTransaction,
   TESTNET_CONTRACT_OPS_RPC_MAX_RESPONSE_BYTES,
   TESTNET_CONTRACT_OPS_RPC_TIMEOUT_MS,
 } from "./contract-ops-rpc.ts";
@@ -95,6 +96,79 @@ test("normalizes omitted entries to empty and preserves rows for later validatio
       entries: [ENTRY, null],
     },
   );
+});
+
+test("simulates only the requested unsigned XDR through the bounded Testnet RPC boundary", async () => {
+  const unsignedXdr = Buffer.from("unsigned-xdr").toString("base64");
+  const simulation = {
+    latestLedger: 456,
+    transactionData: "simulation-xdr",
+    minResourceFee: "12345",
+  };
+  const sequence = fetchSequence([testnetNetworkResponse(), success(1, simulation)]);
+  const result = await simulateTestnetContractOpsTransaction(unsignedXdr, {
+    fetch: sequence.fetcher,
+  });
+
+  assert.deepEqual(result, {
+    ok: true,
+    latestLedger: 456,
+    transactionDataXdr: "simulation-xdr",
+    minResourceFee: "12345",
+    hasRestorePreamble: false,
+  });
+  assert.equal(JSON.parse(String(sequence.requests[1]?.init.body)).method, "simulateTransaction");
+  assert.deepEqual(JSON.parse(String(sequence.requests[1]?.init.body)).params, {
+    transaction: unsignedXdr,
+    xdrFormat: "base64",
+  });
+  assert.equal(sequence.requests[1]?.init.redirect, "error");
+  assert.ok(sequence.requests[1]?.init.signal instanceof AbortSignal);
+});
+
+test("sanitizes simulation failures and enforces the response size limit", async () => {
+  const unsignedXdr = Buffer.from("unsigned-xdr").toString("base64");
+  const failure = fetchSequence([
+    testnetNetworkResponse(),
+    success(1, { latestLedger: 456, error: "provider detail" }),
+  ]);
+  assert.deepEqual(
+    await simulateTestnetContractOpsTransaction(unsignedXdr, { fetch: failure.fetcher }),
+    { ok: false, reason: "simulation_failed" },
+  );
+
+  const malformed = fetchSequence([
+    testnetNetworkResponse(),
+    success(1, { latestLedger: 456, transactionData: "xdr" }),
+  ]);
+  assert.deepEqual(
+    await simulateTestnetContractOpsTransaction(unsignedXdr, { fetch: malformed.fetcher }),
+    { ok: false, reason: "malformed_response" },
+  );
+
+  const large = new Response(new Uint8Array(TESTNET_CONTRACT_OPS_RPC_MAX_RESPONSE_BYTES + 1), {
+    headers: { "content-length": String(TESTNET_CONTRACT_OPS_RPC_MAX_RESPONSE_BYTES + 1) },
+  });
+  const oversized = fetchSequence([testnetNetworkResponse(), large]);
+  assert.deepEqual(
+    await simulateTestnetContractOpsTransaction(unsignedXdr, { fetch: oversized.fetcher }),
+    { ok: false, reason: "malformed_response" },
+  );
+
+  let calls = 0;
+  const unusedFetch = (async () => {
+    calls += 1;
+    return testnetNetworkResponse();
+  }) as typeof fetch;
+  assert.deepEqual(await simulateTestnetContractOpsTransaction("bad-xdr", { fetch: unusedFetch }), {
+    ok: false,
+    reason: "invalid_configuration",
+  });
+  assert.deepEqual(
+    await simulateTestnetContractOpsTransaction("A".repeat(64 * 1024 + 1), { fetch: unusedFetch }),
+    { ok: false, reason: "invalid_configuration" },
+  );
+  assert.equal(calls, 0);
 });
 
 test("rejects unsafe endpoints and invalid key lists before network access", async () => {

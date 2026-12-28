@@ -8,6 +8,7 @@ import {
 export const TESTNET_CONTRACT_OPS_RPC_DEFAULT_URL = "https://soroban-testnet.stellar.org";
 export const TESTNET_CONTRACT_OPS_RPC_TIMEOUT_MS = 8_000;
 export const TESTNET_CONTRACT_OPS_RPC_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_SIMULATION_TRANSACTION_XDR_LENGTH = 64 * 1024;
 
 export type TestnetContractOpsRpcFailureReason =
   | "invalid_configuration"
@@ -29,6 +30,16 @@ export type TestnetContractOpsLedgerEntriesResult =
       ok: false;
       reason: TestnetContractOpsRpcFailureReason;
     };
+
+export type TestnetContractOpsSimulationResult =
+  | Readonly<{
+      ok: true;
+      latestLedger: number;
+      transactionDataXdr: string;
+      minResourceFee: string;
+      hasRestorePreamble: boolean;
+    }>
+  | Readonly<{ ok: false; reason: TestnetContractOpsRpcFailureReason | "simulation_failed" }>;
 
 export type TestnetContractOpsTtlObservation = Readonly<{
   liveUntilLedgerSeq: number;
@@ -92,6 +103,55 @@ export async function readTestnetContractOpsLedgerEntries(
   return runTestnetRead(options, (endpoint, requestFetch, signal) =>
     readLedgerEntries(endpoint, encodedKeys, requestFetch, signal),
   );
+}
+
+/** Simulate one unsigned Soroban transaction using the bounded Testnet RPC boundary. */
+export async function simulateTestnetContractOpsTransaction(
+  unsignedXdr: string,
+  options: TestnetContractOpsRpcOptions = {},
+): Promise<TestnetContractOpsSimulationResult> {
+  if (
+    typeof unsignedXdr !== "string" ||
+    unsignedXdr.length === 0 ||
+    unsignedXdr.length > MAX_SIMULATION_TRANSACTION_XDR_LENGTH ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(unsignedXdr)
+  ) {
+    return { ok: false, reason: "invalid_configuration" };
+  }
+
+  return runTestnetRead(options, async (endpoint, requestFetch, signal) => {
+    const result = await rpcRequest(
+      endpoint,
+      "simulateTransaction",
+      { transaction: unsignedXdr, xdrFormat: "base64" },
+      requestFetch,
+      signal,
+    );
+    if (result.status === "error") return { ok: false, reason: result.reason };
+    if (!isRecord(result.value)) return { ok: false, reason: "malformed_response" };
+    if (typeof result.value.error === "string") {
+      return { ok: false, reason: "simulation_failed" };
+    }
+
+    const { latestLedger, transactionData, minResourceFee, restorePreamble } = result.value;
+    if (
+      typeof latestLedger !== "number" ||
+      !Number.isSafeInteger(latestLedger) ||
+      latestLedger <= 0 ||
+      typeof transactionData !== "string" ||
+      typeof minResourceFee !== "string"
+    ) {
+      return { ok: false, reason: "malformed_response" };
+    }
+
+    return {
+      ok: true,
+      latestLedger,
+      transactionDataXdr: transactionData,
+      minResourceFee,
+      hasRestorePreamble: restorePreamble !== undefined,
+    };
+  });
 }
 
 /** Discover the executable, then observe the instance and its linked WASM code together. */
@@ -382,8 +442,8 @@ async function readLedgerEntries(
 
 async function rpcRequest(
   endpoint: string,
-  method: "getNetwork" | "getLedgerEntries",
-  params: { keys: readonly string[] } | undefined,
+  method: "getNetwork" | "getLedgerEntries" | "simulateTransaction",
+  params: { keys: readonly string[] } | { transaction: string; xdrFormat: "base64" } | undefined,
   requestFetch: typeof globalThis.fetch,
   signal: AbortSignal,
 ): Promise<

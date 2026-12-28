@@ -462,6 +462,7 @@ export const getExtensionSubmission = internalQuery({
   args: {
     projectId: v.id("projects"),
     preparationId: v.id("contractOpsExtensionPreparations"),
+    requireCurrentTarget: v.optional(v.boolean()),
   },
   returns: extensionSubmissionResultValidator,
   handler: async (ctx, args) => {
@@ -472,6 +473,7 @@ export const getExtensionSubmission = internalQuery({
     try {
       if (preparation.claimedAt !== undefined) {
         await requirePreparationSourceAccess(ctx, args.projectId, preparation.sourceAddress);
+        if (args.requireCurrentTarget) await requirePreparationTarget(ctx, preparation);
       } else {
         await requirePreparationTarget(ctx, preparation);
       }

@@ -816,7 +816,11 @@ export const submitExtension = action({
           try {
             const current = await ctx.runQuery(
               internal.contract_ops.action_internal.getExtensionSubmission,
-              { projectId: args.projectId, preparationId: args.preparationId },
+              {
+                projectId: args.projectId,
+                preparationId: args.preparationId,
+                requireCurrentTarget: true,
+              },
             );
             if (
               current.status !== "authorized" ||
@@ -855,7 +859,11 @@ export const submitExtension = action({
 
             const finalAuthorization = await ctx.runQuery(
               internal.contract_ops.action_internal.getExtensionSubmission,
-              { projectId: args.projectId, preparationId: args.preparationId },
+              {
+                projectId: args.projectId,
+                preparationId: args.preparationId,
+                requireCurrentTarget: true,
+              },
             );
             return (
               finalAuthorization.status === "authorized" &&

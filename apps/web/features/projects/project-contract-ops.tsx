@@ -2,6 +2,7 @@
 
 import { useWallet } from "@/core/wallet/wallet-provider";
 import { api } from "@repo/backend/convex/_generated/api";
+import { trackerWasmHash } from "@repo/backend/convex/contract_ops/observations";
 import { Badge } from "@repo/ui/components/ui-customs/badge";
 import { Alert, AlertDescription, AlertTitle } from "@repo/ui/components/ui/alert";
 import {
@@ -28,6 +29,8 @@ import { Component, type ErrorInfo, type ReactNode, useEffect, useRef, useState 
 import type { Id } from "@repo/backend/convex/_generated/dataModel";
 import type { FunctionReturnType } from "convex/server";
 
+import { ContractOpsExtensionReceipts } from "./contract-ops-extension-receipts";
+import { ContractOpsExtensionReview } from "./contract-ops-extension-review";
 import {
   CONTRACT_OPS_FRESHNESS_MS,
   formatContractOpsObservedAt,
@@ -173,6 +176,13 @@ function ContractOpsObservationRow({
   warning,
   thresholdLedgers,
   now,
+  contractId,
+  projectId,
+  sourceAddress,
+  identityType,
+  canManage,
+  linkEligible,
+  expectedWasmHash,
 }: {
   trackerId: Id<"contractOpsTrackers">;
   entry: ContractOpsEntry;
@@ -181,6 +191,13 @@ function ContractOpsObservationRow({
   warning: ContractOpsTracker["warnings"]["instance"];
   thresholdLedgers: number | null | undefined;
   now: number;
+  contractId: string;
+  projectId: Id<"projects">;
+  sourceAddress: string;
+  identityType: ReturnType<typeof useWallet>["identityType"];
+  canManage: boolean;
+  linkEligible: boolean;
+  expectedWasmHash: string | null;
 }) {
   const title = entry === "instance" ? "Contract instance" : "WASM code";
   const headingId = `contractops-${trackerId}-${entry}`;
@@ -244,6 +261,32 @@ function ContractOpsObservationRow({
             {observationStatusCopy[status]}
           </Badge>
           {warningCurrent ? <Badge variant="warning">Low TTL warning</Badge> : null}
+          {canManage &&
+          linkEligible &&
+          identityType === "classic" &&
+          observation &&
+          expectedWasmHash ? (
+            <ContractOpsExtensionReview
+              key={`${projectId}:${sourceAddress}:${trackerId}:${entry}:${expectedWasmHash}`}
+              projectId={projectId}
+              trackerId={trackerId}
+              contractId={contractId}
+              entryKind={entry}
+              sourceAddress={sourceAddress}
+              expectedWasmHash={expectedWasmHash}
+              eligible={status === "live"}
+              now={now}
+            />
+          ) : null}
+          {canManage &&
+          linkEligible &&
+          identityType !== "classic" &&
+          status === "live" &&
+          observation ? (
+            <p className="text-xs text-muted-foreground">
+              Connect a classic Stellar wallet to review an extension.
+            </p>
+          ) : null}
         </div>
         {historical && observation ? (
           <p className="text-sm text-muted-foreground">
@@ -307,6 +350,9 @@ function ContractOpsObservationRow({
 
 function ContractOpsTrackerCard({
   tracker,
+  projectId,
+  sourceAddress,
+  identityType,
   thresholdLedgers,
   now,
   canManage,
@@ -315,6 +361,9 @@ function ContractOpsTrackerCard({
   onUntrack,
 }: {
   tracker: ContractOpsTracker;
+  projectId: Id<"projects">;
+  sourceAddress: string;
+  identityType: ReturnType<typeof useWallet>["identityType"];
   thresholdLedgers: number | null | undefined;
   now: number;
   canManage: boolean;
@@ -331,6 +380,7 @@ function ContractOpsTrackerCard({
       latest === undefined || observation.observedAt > latest.observedAt ? observation : latest,
     undefined,
   );
+  const expectedWasmHash = trackerWasmHash(tracker);
 
   return (
     <li className="grid gap-4 overflow-hidden rounded-xl border bg-gradient-to-b from-card to-background p-4 shadow-sm transition-shadow duration-300 hover:shadow-lg sm:p-5">
@@ -421,21 +471,35 @@ function ContractOpsTrackerCard({
       <div className="grid gap-3 lg:grid-cols-2">
         <ContractOpsObservationRow
           trackerId={tracker.trackerId}
+          contractId={tracker.contractId}
           entry="instance"
           observation={tracker.lastGoodInstance}
           outcome={tracker.linkEligible ? outcome : undefined}
           warning={tracker.warnings.instance}
           thresholdLedgers={thresholdLedgers}
           now={now}
+          projectId={projectId}
+          sourceAddress={sourceAddress}
+          identityType={identityType}
+          canManage={canManage}
+          linkEligible={tracker.linkEligible}
+          expectedWasmHash={expectedWasmHash}
         />
         <ContractOpsObservationRow
           trackerId={tracker.trackerId}
+          contractId={tracker.contractId}
           entry="code"
           observation={tracker.lastGoodCode}
           outcome={tracker.linkEligible ? outcome : undefined}
           warning={tracker.warnings.code}
           thresholdLedgers={thresholdLedgers}
           now={now}
+          projectId={projectId}
+          sourceAddress={sourceAddress}
+          identityType={identityType}
+          canManage={canManage}
+          linkEligible={tracker.linkEligible}
+          expectedWasmHash={expectedWasmHash}
         />
       </div>
       {latestObservation ? (
@@ -560,6 +624,12 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
             ContractOps
           </h1>
           <Badge variant="info">Testnet</Badge>
+          <a
+            className="text-sm text-primary underline underline-offset-4"
+            href="#extension-receipts"
+          >
+            Extension receipts
+          </a>
         </div>
         <p className="text-sm text-muted-foreground">
           Tracked contracts for <span className="font-medium text-foreground">{project.name}</span>.
@@ -660,6 +730,9 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
                 <ContractOpsTrackerCard
                   key={tracker.trackerId}
                   tracker={tracker}
+                  projectId={typedProjectId}
+                  sourceAddress={wallet.address ?? ""}
+                  identityType={wallet.identityType}
                   thresholdLedgers={warningSettings?.thresholdLedgers}
                   now={now}
                   canManage={canManage}
@@ -683,6 +756,10 @@ function ProjectContractOpsContent({ projectId }: ProjectContractOpsProps) {
           </CardContent>
         </Card>
       )}
+      <ContractOpsExtensionReceipts
+        projectId={typedProjectId}
+        canRecover={canManage && wallet.identityType === "classic"}
+      />
     </section>
   );
 }

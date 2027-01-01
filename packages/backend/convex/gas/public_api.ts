@@ -48,7 +48,7 @@ export type GasSponsorResult =
       decision: GasLogProjection;
     }
   | { status: "unauthorized" }
-  | { status: TestnetTransactionEnvelopeErrorCode }
+  | { status: Exclude<TestnetTransactionEnvelopeErrorCode, "preparation_mismatch"> }
   | { status: "idempotency_key_conflict" }
   | { status: "duplicate_transaction" }
   | { status: "payload_too_large" }
@@ -141,7 +141,9 @@ async function sha256(value: string): Promise<string> {
 
 function mapEnvelopeError(error: unknown): GasSponsorResult | null {
   if (!(error instanceof TestnetTransactionEnvelopeError)) return null;
-  return { status: error.code };
+  return {
+    status: error.code === "preparation_mismatch" ? "invalid_request" : error.code,
+  };
 }
 
 function mapAdmissionResult(result: GasAdmissionResult): GasSponsorResult {

@@ -4,10 +4,12 @@ import {
   decodeContractInstanceExecutable,
   deriveContractInstanceKey,
 } from "./contract-ops-ledger-keys.ts";
+import { validateSignedTestnetContractOpsExtension } from "./transaction-envelope.ts";
 
 export const TESTNET_CONTRACT_OPS_RPC_DEFAULT_URL = "https://soroban-testnet.stellar.org";
 export const TESTNET_CONTRACT_OPS_RPC_TIMEOUT_MS = 8_000;
 export const TESTNET_CONTRACT_OPS_RPC_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_SIMULATION_TRANSACTION_XDR_LENGTH = 64 * 1024;
 
 export type TestnetContractOpsRpcFailureReason =
   | "invalid_configuration"
@@ -16,7 +18,8 @@ export type TestnetContractOpsRpcFailureReason =
   | "wrong_network"
   | "timeout"
   | "rpc_unavailable"
-  | "malformed_response";
+  | "malformed_response"
+  | "wasm_hash_mismatch";
 
 export type TestnetContractOpsLedgerEntriesResult =
   | {
@@ -28,6 +31,16 @@ export type TestnetContractOpsLedgerEntriesResult =
       ok: false;
       reason: TestnetContractOpsRpcFailureReason;
     };
+
+export type TestnetContractOpsSimulationResult =
+  | Readonly<{
+      ok: true;
+      latestLedger: number;
+      transactionDataXdr: string;
+      minResourceFee: string;
+      hasRestorePreamble: boolean;
+    }>
+  | Readonly<{ ok: false; reason: TestnetContractOpsRpcFailureReason | "simulation_failed" }>;
 
 export type TestnetContractOpsTtlObservation = Readonly<{
   liveUntilLedgerSeq: number;
@@ -54,6 +67,31 @@ export type TestnetContractOpsRpcOptions = Readonly<{
   /** Injectable transport for deterministic tests and trusted server adapters. */
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
+  /** Require both executable reads to match a previously verified tracker hash. */
+  expectedWasmHash?: string;
+}>;
+
+export type TestnetContractOpsSubmissionStatus =
+  | "pending"
+  | "duplicate"
+  | "confirmed"
+  | "failed"
+  | "rejected"
+  | "unknown"
+  | "not_sent";
+
+export type TestnetContractOpsSubmissionResult = Readonly<{
+  status: TestnetContractOpsSubmissionStatus;
+  inclusionLedger?: number;
+}>;
+
+export type TestnetContractOpsTransactionLookup = Readonly<
+  { status: "not_found" | "unknown" } | { status: "confirmed" | "failed"; inclusionLedger: number }
+>;
+
+export type TestnetContractOpsReceiptExpectation = Readonly<{
+  sourceAddress: string;
+  minimumLedger: number;
 }>;
 
 type JsonRpcEnvelope = {
@@ -91,11 +129,230 @@ export async function readTestnetContractOpsLedgerEntries(
   );
 }
 
+/** Simulate one unsigned Soroban transaction using the bounded Testnet RPC boundary. */
+export async function simulateTestnetContractOpsTransaction(
+  unsignedXdr: string,
+  options: TestnetContractOpsRpcOptions = {},
+): Promise<TestnetContractOpsSimulationResult> {
+  if (
+    typeof unsignedXdr !== "string" ||
+    unsignedXdr.length === 0 ||
+    unsignedXdr.length > MAX_SIMULATION_TRANSACTION_XDR_LENGTH ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(unsignedXdr)
+  ) {
+    return { ok: false, reason: "invalid_configuration" };
+  }
+
+  return runTestnetRead(options, async (endpoint, requestFetch, signal) => {
+    const result = await rpcRequest(
+      endpoint,
+      "simulateTransaction",
+      { transaction: unsignedXdr, xdrFormat: "base64" },
+      requestFetch,
+      signal,
+    );
+    if (result.status === "error") return { ok: false, reason: result.reason };
+    if (!isRecord(result.value)) return { ok: false, reason: "malformed_response" };
+    if (typeof result.value.error === "string") {
+      return { ok: false, reason: "simulation_failed" };
+    }
+
+    const { latestLedger, transactionData, minResourceFee, restorePreamble } = result.value;
+    if (
+      typeof latestLedger !== "number" ||
+      !Number.isSafeInteger(latestLedger) ||
+      latestLedger <= 0 ||
+      typeof transactionData !== "string" ||
+      typeof minResourceFee !== "string"
+    ) {
+      return { ok: false, reason: "malformed_response" };
+    }
+
+    return {
+      ok: true,
+      latestLedger,
+      transactionDataXdr: transactionData,
+      minResourceFee,
+      hasRestorePreamble: restorePreamble !== undefined,
+    };
+  });
+}
+
+/** Submit one signed Testnet transaction and resolve an interrupted send by its known hash. */
+export async function submitTestnetContractOpsTransaction(
+  signedXdr: string,
+  transactionHash: string,
+  options: TestnetContractOpsRpcOptions &
+    Readonly<{
+      authorizeSend?: () => Promise<boolean>;
+      receiptExpectation?: TestnetContractOpsReceiptExpectation;
+    }> = {},
+): Promise<TestnetContractOpsSubmissionResult> {
+  if (
+    typeof signedXdr !== "string" ||
+    signedXdr.length === 0 ||
+    signedXdr.length > MAX_SIMULATION_TRANSACTION_XDR_LENGTH ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(signedXdr) ||
+    !/^[0-9a-f]{64}$/i.test(transactionHash)
+  ) {
+    return { status: "unknown" };
+  }
+
+  const sendResult = await runTestnetRead(options, async (endpoint, requestFetch, signal) => {
+    if (options.authorizeSend && !(await options.authorizeSend().catch(() => false))) {
+      return { ok: true, status: "not_sent" as const };
+    }
+    const response = await rpcRequest(
+      endpoint,
+      "sendTransaction",
+      { transaction: signedXdr },
+      requestFetch,
+      signal,
+    );
+    if (response.status === "error") return { ok: false, reason: response.reason };
+    if (!isRecord(response.value) || typeof response.value.status !== "string") {
+      return { ok: false, reason: "malformed_response" };
+    }
+    if (
+      typeof response.value.hash !== "string" ||
+      response.value.hash.toLowerCase() !== transactionHash.toLowerCase()
+    ) {
+      return { ok: false, reason: "malformed_response" };
+    }
+    if (response.value.status === "PENDING") return { ok: true, status: "pending" as const };
+    if (response.value.status === "DUPLICATE") return { ok: true, status: "duplicate" as const };
+    if (response.value.status === "ERROR") return { ok: true, status: "rejected" as const };
+    return { ok: false, reason: "rpc_unavailable" };
+  });
+
+  if (sendResult.ok) {
+    if (sendResult.status !== "pending" && sendResult.status !== "duplicate") {
+      return { status: sendResult.status };
+    }
+    const receipt = await getTestnetContractOpsTransaction(
+      transactionHash,
+      options.receiptExpectation ?? { sourceAddress: "", minimumLedger: 1 },
+      options,
+    );
+    if (receipt.status === "confirmed" || receipt.status === "failed") return receipt;
+    return { status: sendResult.status };
+  }
+  if (sendResult.reason === "wrong_network" || sendResult.reason === "invalid_endpoint") {
+    return { status: "unknown" };
+  }
+
+  const lookup = await getTestnetContractOpsTransaction(
+    transactionHash,
+    options.receiptExpectation ?? { sourceAddress: "", minimumLedger: 1 },
+    options,
+  );
+  if (lookup.status === "confirmed" || lookup.status === "failed") return lookup;
+  return { status: "unknown" };
+}
+
+/** Read and validate one saved transaction receipt without submitting the transaction. */
+export async function getTestnetContractOpsTransaction(
+  transactionHash: string,
+  expectation: TestnetContractOpsReceiptExpectation,
+  options: TestnetContractOpsRpcOptions = {},
+): Promise<TestnetContractOpsTransactionLookup> {
+  if (
+    !/^[0-9a-f]{64}$/i.test(transactionHash) ||
+    !Number.isSafeInteger(expectation.minimumLedger) ||
+    expectation.minimumLedger < 1 ||
+    expectation.minimumLedger > 0xffff_ffff
+  ) {
+    return { status: "unknown" };
+  }
+  return runTestnetRead(options, async (endpoint, requestFetch, signal) => {
+    const response = await rpcRequest(
+      endpoint,
+      "getTransaction",
+      { hash: transactionHash, xdrFormat: "base64" },
+      requestFetch,
+      signal,
+    );
+    if (response.status !== "ok" || !isRecord(response.value)) {
+      return { ok: false, reason: "malformed_response" };
+    }
+    const receipt = response.value;
+    if (
+      typeof receipt.txHash !== "string" ||
+      receipt.txHash.toLowerCase() !== transactionHash.toLowerCase() ||
+      !validLedger(receipt.latestLedger) ||
+      !validLedger(receipt.oldestLedger) ||
+      receipt.oldestLedger > receipt.latestLedger
+    ) {
+      return { ok: false, reason: "malformed_response" };
+    }
+    if (receipt.status === "NOT_FOUND") {
+      return receipt.ledger === 0
+        ? { ok: true, status: "not_found" as const }
+        : { ok: false, reason: "malformed_response" };
+    }
+    if (
+      (receipt.status !== "SUCCESS" && receipt.status !== "FAILED") ||
+      !validLedger(receipt.ledger) ||
+      receipt.ledger < receipt.oldestLedger ||
+      receipt.ledger > receipt.latestLedger ||
+      receipt.ledger < expectation.minimumLedger ||
+      receipt.feeBump !== false ||
+      typeof receipt.envelopeXdr !== "string" ||
+      typeof receipt.resultXdr !== "string" ||
+      receipt.resultXdr.length === 0 ||
+      receipt.resultXdr.length > MAX_SIMULATION_TRANSACTION_XDR_LENGTH ||
+      !isCanonicalBase64(receipt.resultXdr)
+    ) {
+      return { ok: false, reason: "malformed_response" };
+    }
+
+    try {
+      validateSignedTestnetContractOpsExtension(receipt.envelopeXdr, {
+        sourceAddress: expectation.sourceAddress,
+        preparedHash: transactionHash,
+      });
+      const result = xdr.TransactionResult.fromXDR(receipt.resultXdr, "base64");
+      const resultStatus = result.result().switch().name;
+      if (
+        (receipt.status === "SUCCESS" && resultStatus !== "txSuccess") ||
+        (receipt.status === "FAILED" && resultStatus !== "txFailed")
+      ) {
+        return { ok: false, reason: "malformed_response" };
+      }
+    } catch {
+      return { ok: false, reason: "malformed_response" };
+    }
+
+    return {
+      ok: true,
+      status: receipt.status === "SUCCESS" ? ("confirmed" as const) : ("failed" as const),
+      inclusionLedger: receipt.ledger,
+    };
+  }).then((result) => (result.ok ? result : { status: "unknown" as const }));
+}
+
+function validLedger(value: unknown): value is number {
+  return (
+    typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 0xffff_ffff
+  );
+}
+
+function isCanonicalBase64(value: string): boolean {
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
+    return false;
+  }
+  return Buffer.from(value, "base64").toString("base64") === value;
+}
+
 /** Discover the executable, then observe the instance and its linked WASM code together. */
 export async function readTestnetContractOpsTtl(
   contractId: string,
   options: TestnetContractOpsRpcOptions = {},
 ): Promise<TestnetContractOpsTtlResult> {
+  if (options.expectedWasmHash !== undefined && !/^[0-9a-f]{64}$/i.test(options.expectedWasmHash)) {
+    return { ok: false, reason: "invalid_configuration" };
+  }
+
   let instanceKey: xdr.LedgerKey;
   try {
     instanceKey = deriveContractInstanceKey(contractId);
@@ -115,6 +372,12 @@ export async function readTestnetContractOpsTtl(
     }
     if (discoveredExecutable.kind !== "wasm") {
       return { ok: true, outcome: "unavailable" };
+    }
+    if (
+      options.expectedWasmHash !== undefined &&
+      discoveredExecutable.wasmHash !== options.expectedWasmHash.toLowerCase()
+    ) {
+      return { ok: false, reason: "wasm_hash_mismatch" };
     }
 
     const codeKey = discoveredExecutable.codeKey;
@@ -137,6 +400,12 @@ export async function readTestnetContractOpsTtl(
     }
     if (executable.kind !== "wasm") {
       return { ok: true, outcome: "unavailable" };
+    }
+    if (
+      options.expectedWasmHash !== undefined &&
+      executable.wasmHash !== options.expectedWasmHash.toLowerCase()
+    ) {
+      return { ok: false, reason: "wasm_hash_mismatch" };
     }
 
     const observedAt = Date.now();
@@ -363,8 +632,17 @@ async function readLedgerEntries(
 
 async function rpcRequest(
   endpoint: string,
-  method: "getNetwork" | "getLedgerEntries",
-  params: { keys: readonly string[] } | undefined,
+  method:
+    | "getNetwork"
+    | "getLedgerEntries"
+    | "simulateTransaction"
+    | "sendTransaction"
+    | "getTransaction",
+  params:
+    | { keys: readonly string[] }
+    | { transaction: string; xdrFormat?: "base64" }
+    | { hash: string; xdrFormat?: "base64" }
+    | undefined,
   requestFetch: typeof globalThis.fetch,
   signal: AbortSignal,
 ): Promise<

@@ -5,6 +5,14 @@ import type { GasFixtureBrowserApi, GasFixtureConfig } from "./fixtures/store";
 const FIXTURE_STORAGE_KEY = "velo:e2e:gas-fixture";
 const ownerProjectUrl = "/projects/project-gas-owner/contractops";
 const memberProjectUrl = "/projects/project-gas-member/contractops";
+const prepareExtensionName = "contract_ops/action:prepareExtension";
+const submitExtensionName = "contract_ops/action:submitExtension";
+const reconcileExtensionName = "contract_ops/action:reconcileExtension";
+const contractId = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+const wasmHash = "a".repeat(64);
+const ownerAddress = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+const editorAddress = "GDJI5PQTBNDY3RHOV7WXGOMAL2S54WQRS6ZOKHOE7BNMFO7GCAH7TR5R";
+const signTransactionName = "wallet/signTransaction";
 
 declare global {
   interface Window {
@@ -33,7 +41,65 @@ async function fixtureCallCount(page: Page, functionName: string) {
   return (await fixtureCalls(page)).filter((call) => call.functionName === functionName).length;
 }
 
-test.describe("ContractOps project route", () => {
+function preparedExtension(entryKind: "instance" | "code", sourceAddress: string) {
+  const baselineLiveUntil = entryKind === "instance" ? 1_010_000 : 1_020_000;
+  const extendTo = entryKind === "instance" ? 12_000 : 22_000;
+  return {
+    status: "prepared",
+    preparationId: "contractops-extension-preparation-e2e",
+    preparedHash: "c".repeat(64),
+    expiresAt: Date.parse("2026-09-16T12:02:00.000Z"),
+    unsignedXdr: "unsigned-testnet-envelope",
+    review: {
+      network: "testnet",
+      contractId,
+      entryKind,
+      sourceAddress,
+      baseline: {
+        liveUntilLedgerSeq: baselineLiveUntil,
+        observedLedger: 1_000_000,
+        observedAt: Date.parse("2026-09-16T12:00:00.000Z"),
+        remainingLedgers: entryKind === "instance" ? 10_000 : 20_000,
+        wasmHash,
+      },
+      extendTo,
+      simulationLedger: 1_000_012,
+      inclusionFeeStroops: 100,
+      resourceFeeStroops: "180000",
+      totalFeeStroops: 180_100,
+    },
+  };
+}
+
+async function prepareExtensionReview(
+  page: Page,
+  entryKind: "instance" | "code",
+  sourceAddress: string,
+) {
+  const entryName = entryKind === "instance" ? "Contract instance" : "WASM code";
+  const entry = page.getByRole("region", { name: entryName }).first();
+  await entry.getByRole("button", { name: "Review extension" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog
+    .getByLabel("Requested lifetime in ledgers")
+    .fill(entryKind === "instance" ? "12000" : "22000");
+  await dialog.getByRole("button", { name: "Prepare review" }).click();
+  await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+    name: prepareExtensionName,
+    result: preparedExtension(entryKind, sourceAddress),
+  });
+  await expect(
+    dialog.getByRole("heading", { name: "Simulated transaction details" }),
+  ).toBeVisible();
+  return dialog;
+}
+
+async function reloadContractOps(page: Page) {
+  await page.reload();
+  await expect.poll(() => page.evaluate(() => Boolean(window.__veloGasE2E))).toBe(true);
+}
+
+test.describe("ContractOps project route (simulated)", () => {
   test("links ContractOps from Observe for the selected project by keyboard", async ({ page }) => {
     await page.addInitScript(
       ({ key, value }) => {
@@ -110,6 +176,7 @@ test.describe("ContractOps project route", () => {
     await expect(page.getByLabel("Active Registry link")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Refresh/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Untrack contract/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Review extension" })).toHaveCount(0);
     await expect(
       page.getByText("Warn when remaining TTL is at or below 20,000 ledgers."),
     ).toBeVisible();
@@ -124,6 +191,561 @@ test.describe("ContractOps project route", () => {
     await expect(
       firstTracker.getByRole("region", { name: "WASM code" }).getByText("Low TTL warning"),
     ).toHaveCount(1);
+  });
+
+  test("lets an owner review instance and code extension preparations without signing or submitting", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    const instanceReviewButton = instance.getByRole("button", { name: "Review extension" });
+    await instanceReviewButton.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog");
+    await expect(
+      dialog.getByRole("heading", { name: "Review contract instance extension" }),
+    ).toBeVisible();
+    await dialog.getByLabel("Requested lifetime in ledgers").fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await expect(dialog.getByRole("status")).toContainText("Reading the entry");
+
+    const instanceCall = (await fixtureCalls(page)).find(
+      (call) => call.functionName === prepareExtensionName,
+    );
+    expect(instanceCall?.args).toMatchObject({
+      projectId: "project-gas-owner",
+      trackerId: "tracker-project-gas-owner-0",
+      contractId,
+      sourceAddress: ownerAddress,
+      network: "testnet",
+      entryKind: "instance",
+      expectedWasmHash: wasmHash,
+      extendTo: 12_000,
+    });
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("instance", ownerAddress),
+    });
+    await expect(dialog.getByText("10,000 ledgers")).toBeVisible();
+    await expect(dialog.getByText("180,100 stroops")).toBeVisible();
+    await expect(dialog.getByText("0.0180100 XLM")).toBeVisible();
+    await dialog.getByRole("button", { name: "Close review" }).click();
+
+    const code = page.getByRole("region", { name: "WASM code" }).first();
+    await code.getByRole("button", { name: "Review extension" }).click();
+    await page.getByRole("dialog").getByLabel("Requested lifetime in ledgers").fill("12000");
+    await page.getByRole("dialog").getByRole("button", { name: "Prepare review" }).click();
+    const codeCall = (await fixtureCalls(page)).filter(
+      (call) => call.functionName === prepareExtensionName,
+    )[1];
+    expect(codeCall?.args).toMatchObject({ entryKind: "code", expectedWasmHash: wasmHash });
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("code", ownerAddress),
+    });
+    const codeDialog = page.getByRole("dialog");
+    await expect(codeDialog.getByText(wasmHash)).toBeVisible();
+    await expect(codeDialog.getByText("Review expires at UTC")).toBeVisible();
+    await page.clock.fastForward(121_000);
+    await expect(
+      codeDialog.getByText("This review expired. Prepare a new review before continuing."),
+    ).toBeVisible();
+    await expect(codeDialog.getByRole("button", { name: "Prepare again" })).toBeVisible();
+
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSignTransactionCount())).toBe(0);
+    expect(
+      (await fixtureCalls(page)).filter((call) => /submit/i.test(call.functionName)),
+    ).toHaveLength(0);
+  });
+
+  test("lets an editor prepare review and handles invalid input and stale responses", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "editor", projectId: "project-gas-owner" });
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    await instance.getByRole("button", { name: "Review extension" }).click();
+    const dialog = page.getByRole("dialog");
+    const lifetime = dialog.getByLabel("Requested lifetime in ledgers");
+    await lifetime.fill("4294967296");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("1 to 4,294,967,295");
+    expect(await fixtureCallCount(page, prepareExtensionName)).toBe(0);
+
+    await lifetime.fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, { status: "stale" }),
+      prepareExtensionName,
+    );
+    await expect(dialog.getByRole("alert")).toContainText("entry changed or its baseline expired");
+    const call = (await fixtureCalls(page)).find(
+      (candidate) => candidate.functionName === prepareExtensionName,
+    );
+    expect(call?.args).toMatchObject({ sourceAddress: editorAddress, entryKind: "instance" });
+
+    await lifetime.fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("instance", editorAddress),
+    });
+    await expect(dialog.getByText("12,000 ledgers")).toBeVisible();
+    await dialog.getByRole("button", { name: "Close review" }).click();
+
+    const code = page.getByRole("region", { name: "WASM code" }).first();
+    await code.getByRole("button", { name: "Review extension" }).click();
+    const codeDialog = page.getByRole("dialog");
+    await codeDialog.getByLabel("Requested lifetime in ledgers").fill("12000");
+    await codeDialog.getByRole("button", { name: "Prepare review" }).click();
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("code", editorAddress),
+    });
+    await expect(codeDialog.getByText(wasmHash)).toBeVisible();
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSignTransactionCount())).toBe(0);
+  });
+
+  test("requires explicit signing and submission for an instance extension", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+    expect(await fixtureCallCount(page, signTransactionName)).toBe(0);
+    await expect(dialog.getByRole("button", { name: "Sign with wallet" })).toBeEnabled();
+    await expect(dialog.getByRole("button", { name: "Close review" })).toBeEnabled();
+
+    await dialog.getByRole("button", { name: "Sign with wallet" }).focus();
+    await page.keyboard.press("Enter");
+
+    const signCall = (await fixtureCalls(page)).find(
+      (call) => call.functionName === signTransactionName,
+    );
+    expect(signCall?.args).toEqual({ xdr: "unsigned-testnet-envelope" });
+    await expect(dialog.getByRole("status")).toContainText(
+      "Wallet signature received. Transaction has not been submitted.",
+    );
+    await expect(dialog.getByRole("button", { name: "Submit to Testnet" })).toBeEnabled();
+    expect(await fixtureCallCount(page, submitExtensionName)).toBe(0);
+    await dialog.getByRole("button", { name: "Submit to Testnet" }).evaluate((button) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      }
+    });
+    await expect(dialog.getByRole("button", { name: "Submitting once…" })).toBeDisabled();
+    expect(await fixtureCallCount(page, submitExtensionName)).toBe(1);
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: submitExtensionName,
+      result: {
+        status: "confirmed",
+        transactionHash: "c".repeat(64),
+        inclusionLedger: 1_000_020,
+        verifiedObservation: {
+          liveUntilLedgerSeq: 1_012_020,
+          observedLedger: 1_000_021,
+          observedAt: Date.now(),
+          remainingLedgers: 11_999,
+          wasmHash: "a".repeat(64),
+        },
+      },
+    });
+    await expect(dialog.getByRole("status")).toContainText(
+      "the selected entry's TTL increased to ledger 1012020 in observation ledger 1000021",
+    );
+    await dialog.getByRole("button", { name: "Close review" }).click();
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
+    const receipts = page.getByRole("list", { name: "Testnet extension receipts" });
+    const receipt = receipts.getByRole("listitem").first();
+    await expect(receipt.getByText("Verified")).toBeVisible();
+    await expect(receipt).toContainText("12,000 ledgers");
+    await expect(receipt).toContainText("180,100 stroops");
+    await expect(receipt).toContainText("Before signing");
+    await expect(receipt).toContainText("After confirmation");
+    await expect(
+      receipt.getByRole("link", { name: "View on Stellar Expert Testnet" }),
+    ).toHaveAttribute("href", `https://stellar.expert/explorer/testnet/tx/${"c".repeat(64)}`);
+    const storedValues = await page.evaluate(() =>
+      [...Object.keys(window.localStorage), ...Object.keys(window.sessionStorage)]
+        .map((key) => window.localStorage.getItem(key) ?? window.sessionStorage.getItem(key) ?? "")
+        .join("\n"),
+    );
+    expect(storedValues).not.toContain("unsigned-testnet-envelope");
+    await reloadContractOps(page);
+    const reloadedReceipt = page
+      .getByRole("list", { name: "Testnet extension receipts" })
+      .getByRole("listitem")
+      .first();
+    await expect(reloadedReceipt.getByText("Verified")).toBeVisible();
+    await expect(reloadedReceipt).toContainText("11,999 ledgers");
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
+  });
+
+  test("allows an editor to sign a code extension with their connected wallet", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "editor", projectId: "project-gas-owner" });
+
+    const dialog = await prepareExtensionReview(page, "code", editorAddress);
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+
+    await expect(dialog.getByRole("status")).toContainText(
+      "Wallet signature received. Transaction has not been submitted.",
+    );
+    expect(await fixtureCallCount(page, signTransactionName)).toBe(1);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+    await dialog.getByRole("button", { name: "Submit to Testnet" }).click();
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: submitExtensionName,
+      result: { status: "pending", transactionHash: "c".repeat(64) },
+    });
+    await expect(dialog.getByRole("status")).toContainText("Testnet accepted the transaction");
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
+  });
+
+  test("keeps an unexpired review after wallet rejection and requires a new explicit click", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    const signButton = dialog.getByRole("button", { name: "Sign with wallet" });
+    await signButton.evaluate((button) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      }
+    });
+    await expect(dialog.getByRole("button", { name: "Waiting for wallet…" })).toBeDisabled();
+    expect(await fixtureCallCount(page, signTransactionName)).toBe(1);
+
+    await page.evaluate(() => window.__veloGasE2E?.rejectSigning("WALLET_REJECTED"));
+    await expect(dialog.getByRole("alert")).toContainText("Signing was declined");
+    await expect(
+      page.getByRole("list", { name: "Testnet extension receipts" }).getByRole("listitem"),
+    ).toHaveCount(0);
+    await expect(signButton).toBeEnabled();
+    await signButton.click();
+    await expect(dialog.getByRole("status")).toContainText(
+      "Wallet signature received. Transaction has not been submitted.",
+    );
+    expect(await fixtureCallCount(page, signTransactionName)).toBe(2);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+    await expect(dialog.getByRole("button", { name: "Submit to Testnet" })).toBeEnabled();
+  });
+
+  test("recovers a pending code receipt after reload and verifies TTL without resubmitting", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "editor", projectId: "project-gas-owner" });
+
+    const dialog = await prepareExtensionReview(page, "code", editorAddress);
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await dialog.getByRole("button", { name: "Submit to Testnet" }).click();
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: submitExtensionName,
+      result: { status: "pending", transactionHash: "c".repeat(64) },
+    });
+    await dialog.getByRole("button", { name: "Close review" }).click();
+    await expect(
+      page.getByRole("list", { name: "Testnet extension receipts" }).getByText("Pending"),
+    ).toBeVisible();
+
+    await reloadContractOps(page);
+    const receiptList = page.getByRole("list", { name: "Testnet extension receipts" });
+    const receipt = receiptList.getByRole("listitem").first();
+    await expect(receipt.getByText("Pending")).toBeVisible();
+    await receipt.getByRole("button", { name: "Check status" }).click();
+    const reconcileCall = (await fixtureCalls(page)).find(
+      (call) => call.functionName === reconcileExtensionName,
+    );
+    expect(reconcileCall?.args).toEqual({
+      projectId: "project-gas-owner",
+      preparationId: "contractops-extension-preparation-e2e",
+    });
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: reconcileExtensionName,
+      result: {
+        status: "confirmed",
+        transactionHash: "c".repeat(64),
+        inclusionLedger: 1_000_020,
+      },
+    });
+    await expect(receipt.getByText("Confirmed · awaiting TTL verification")).toBeVisible();
+    await expect(receipt).toContainText("1,000,020");
+    await expect(receipt.getByRole("region", { name: "After confirmation" })).toContainText(
+      "TTL reading unavailable.",
+    );
+    await receipt.getByRole("button", { name: "Retry TTL verification" }).click();
+    const verifyCall = (await fixtureCalls(page)).filter(
+      (call) => call.functionName === reconcileExtensionName,
+    )[1];
+    expect(verifyCall?.args).toEqual({
+      projectId: "project-gas-owner",
+      preparationId: "contractops-extension-preparation-e2e",
+    });
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: reconcileExtensionName,
+      result: {
+        status: "confirmed",
+        transactionHash: "c".repeat(64),
+        inclusionLedger: 1_000_020,
+        verifiedObservation: {
+          liveUntilLedgerSeq: 1_022_020,
+          observedLedger: 1_000_021,
+          observedAt: Date.now(),
+          remainingLedgers: 21_999,
+          wasmHash,
+        },
+      },
+    });
+    await expect(receipt.getByText("Verified")).toBeVisible();
+    await expect(receipt).toContainText("22,000 ledgers");
+    await expect(receipt).toContainText("21,999 ledgers");
+    await expect(receipt.getByRole("button", { name: "Check status" })).toHaveCount(0);
+    await expect(receipt.getByRole("button", { name: "Retry TTL verification" })).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
+
+    await reloadContractOps(page);
+    const savedReceipt = page
+      .getByRole("list", { name: "Testnet extension receipts" })
+      .getByRole("listitem")
+      .first();
+    await expect(savedReceipt.getByText("Verified")).toBeVisible();
+    await expect(savedReceipt).toContainText("21,999 ledgers");
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
+  });
+
+  test("keeps receipt history project-scoped and readable to viewers after reload", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(
+      page,
+      { session: "settings-owner", projectId: "project-gas-member" },
+      memberProjectUrl,
+    );
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await dialog.getByRole("button", { name: "Submit to Testnet" }).click();
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: submitExtensionName,
+      result: { status: "pending", transactionHash: "c".repeat(64) },
+    });
+    await dialog.getByRole("button", { name: "Close review" }).click();
+    await expect(
+      page.getByRole("list", { name: "Testnet extension receipts" }).getByText("Pending"),
+    ).toBeVisible();
+
+    await page.goto(ownerProjectUrl);
+    await expect(page.getByText("No extension receipts yet.")).toBeVisible();
+    await page.evaluate((key) => {
+      const config = JSON.parse(window.localStorage.getItem(key) ?? "{}");
+      window.localStorage.setItem(
+        key,
+        JSON.stringify({ ...config, session: "viewer", projectId: "project-gas-member" }),
+      );
+    }, FIXTURE_STORAGE_KEY);
+    await page.goto(memberProjectUrl);
+    await expect(page.getByText("Member-only Gas Project")).toBeVisible();
+    const viewerReceipt = page
+      .getByRole("list", { name: "Testnet extension receipts" })
+      .getByRole("listitem")
+      .first();
+    await expect(viewerReceipt.getByText("Pending")).toBeVisible();
+    await expect(viewerReceipt.getByRole("button", { name: "Check status" })).toHaveCount(0);
+    await expect(viewerReceipt.getByRole("button", { name: "Retry TTL verification" })).toHaveCount(
+      0,
+    );
+    await expect(page.getByRole("button", { name: "Review extension" })).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
+  });
+
+  test("preserves a pending receipt and sanitized feedback when recovery is interrupted", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "editor", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", editorAddress);
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await dialog.getByRole("button", { name: "Submit to Testnet" }).click();
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: submitExtensionName,
+      result: { status: "pending", transactionHash: "c".repeat(64) },
+    });
+    await dialog.getByRole("button", { name: "Close review" }).click();
+    await reloadContractOps(page);
+
+    const receipt = page
+      .getByRole("list", { name: "Testnet extension receipts" })
+      .getByRole("listitem")
+      .first();
+    await receipt.getByRole("button", { name: "Check status" }).click();
+    await page.evaluate(({ name, message }) => window.__veloGasE2E?.rejectNext(name, message), {
+      name: reconcileExtensionName,
+      message: "private RPC provider diagnostic",
+    });
+    await expect(receipt.getByRole("status")).toContainText("The check was interrupted");
+    await expect(receipt.getByRole("status")).not.toContainText("private RPC provider diagnostic");
+    await expect(receipt.getByText("Pending")).toBeVisible();
+    await expect(receipt.getByRole("button", { name: "Check status" })).toBeEnabled();
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
+    await reloadContractOps(page);
+    const savedReceipt = page
+      .getByRole("list", { name: "Testnet extension receipts" })
+      .getByRole("listitem")
+      .first();
+    await expect(savedReceipt.getByText("Pending")).toBeVisible();
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(1);
+  });
+
+  test("ignores a late wallet response after closing the review", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await dialog.getByRole("button", { name: "Close review" }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("invalidates a signing response after the wallet account changes", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await page.evaluate(() => window.__veloGasE2E?.configure({ session: "editor" }));
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(
+      page
+        .getByRole("dialog")
+        .getByText("Wallet signature received. Transaction has not been submitted."),
+    ).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("invalidates a signing response after switching wallet providers for the same account", async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await page.evaluate(() =>
+      window.__veloGasE2E?.configure({ session: "owner", walletId: "second-e2e-wallet" }),
+    );
+    await expect(dialog.getByRole("alert")).toContainText("Your wallet changed");
+
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(
+      dialog.getByText("Wallet signature received. Transaction has not been submitted."),
+    ).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("ignores a late wallet response after disconnecting", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await page.evaluate(() => window.__veloGasE2E?.configure({ session: "disconnected" }));
+    await expect(page).toHaveURL(/\/login/);
+
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("expires an in-flight signing handoff and discards its late result", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+    const dialog = await prepareExtensionReview(page, "instance", ownerAddress);
+
+    await page.evaluate(() => window.__veloGasE2E?.deferNextSigning());
+    await dialog.getByRole("button", { name: "Sign with wallet" }).click();
+    await page.clock.fastForward(121_000);
+    await expect(
+      dialog.getByText("This review expired. Prepare a new review before continuing."),
+    ).toBeVisible();
+    await page.evaluate(
+      (name) => window.__veloGasE2E?.resolveNext(name, "late-signed-xdr"),
+      signTransactionName,
+    );
+    await expect(
+      dialog.getByText("Wallet signature received. Transaction has not been submitted."),
+    ).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSubmissionAttemptCount())).toBe(0);
+  });
+
+  test("discards a preparation response after the member cancels", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    await instance.getByRole("button", { name: "Review extension" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Requested lifetime in ledgers").fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await expect(dialog.getByRole("button", { name: "Preparing review…" })).toBeDisabled();
+    expect(await fixtureCallCount(page, prepareExtensionName)).toBe(1);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await page.evaluate(({ name, result }) => window.__veloGasE2E?.resolveNext(name, result), {
+      name: prepareExtensionName,
+      result: preparedExtension("instance", ownerAddress),
+    });
+
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(await page.evaluate(() => window.__veloGasE2E?.getSignTransactionCount())).toBe(0);
+  });
+
+  test("sanitizes a rejected extension preparation", async ({ page }) => {
+    await page.clock.install({ time: new Date("2026-09-16T12:00:00.000Z") });
+    await gotoContractOps(page, { session: "owner", projectId: "project-gas-owner" });
+
+    const instance = page.getByRole("region", { name: "Contract instance" }).first();
+    await instance.getByRole("button", { name: "Review extension" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Requested lifetime in ledgers").fill("12000");
+    await dialog.getByRole("button", { name: "Prepare review" }).click();
+    await page.evaluate(({ name, message }) => window.__veloGasE2E?.rejectNext(name, message), {
+      name: prepareExtensionName,
+      message: "provider response with secret-looking text",
+    });
+
+    const alert = dialog.getByRole("alert");
+    await expect(alert).toContainText("The review could not be prepared");
+    await expect(alert).not.toContainText("provider response with secret-looking text");
   });
 
   test("saves and clears an integer TTL threshold with validation and pending feedback", async ({

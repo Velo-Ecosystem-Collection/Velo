@@ -3,6 +3,8 @@ import { assertValidContractId, assertValidPublicKey } from "@repo/stellar/valid
 import type { api } from "@repo/backend/convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 
+import { getTestnetTransactionExplorerUrl } from "./testnet-explorer.ts";
+
 const STROOPS_PER_XLM = 10_000_000n;
 const GAS_MAX_STROOPS = 2n ** 63n - 1n;
 const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
@@ -110,22 +112,22 @@ export type GasExplorerLink = {
   url: string;
 };
 
-export const STELLAR_EXPERT_TESTNET_ORIGIN = "https://stellar.expert/explorer/testnet";
-
-const STELLAR_TRANSACTION_HASH_PATTERN = /^[a-fA-F0-9]{64}$/;
+export { STELLAR_EXPERT_TESTNET_ORIGIN } from "./testnet-explorer.ts";
 
 /** Build a Testnet explorer lookup only from a validated transaction hash. */
 export function getGasExplorerLink(
   hash: string | null | undefined,
   kind: GasExplorerLinkKind,
 ): GasExplorerLink | null {
-  if (typeof hash !== "string" || !STELLAR_TRANSACTION_HASH_PATTERN.test(hash)) return null;
+  if (typeof hash !== "string") return null;
+  const url = getTestnetTransactionExplorerUrl(hash);
+  if (!url) return null;
 
   return {
     kind,
     hash,
     label: kind === "inner" ? "Inner transaction lookup" : "Outer FeeBump lookup",
-    url: `${STELLAR_EXPERT_TESTNET_ORIGIN}/tx/${hash}`,
+    url,
   };
 }
 

@@ -183,6 +183,31 @@ test("hash changes and ledger regression cannot publish the discovered code TTL"
   assert.equal(second.ok && second.outcome, "unavailable");
 });
 
+test("a pinned WASM hash rejects replacement during discovery or the paired read", async () => {
+  const replacementHash = Buffer.alloc(32, 4);
+  const changedAtDiscovery = reader(
+    [instanceRow(replacementHash)],
+    [instanceRow(replacementHash), codeRow(replacementHash)],
+  );
+  const discoveryResult = await readTestnetContractOpsTtl(contractId, {
+    fetch: changedAtDiscovery.fetcher,
+    expectedWasmHash: hash.toString("hex"),
+  });
+  assert.deepEqual(discoveryResult, { ok: false, reason: "wasm_hash_mismatch" });
+  assert.equal(changedAtDiscovery.requests.length, 2);
+
+  const changedDuringPair = reader(
+    [instanceRow(hash)],
+    [instanceRow(replacementHash), codeRow(hash)],
+  );
+  const pairedResult = await readTestnetContractOpsTtl(contractId, {
+    fetch: changedDuringPair.fetcher,
+    expectedWasmHash: hash.toString("hex"),
+  });
+  assert.deepEqual(pairedResult, { ok: false, reason: "wasm_hash_mismatch" });
+  assert.equal(changedDuringPair.requests.length, 3);
+});
+
 test("invalid contract IDs make no RPC calls", async () => {
   let calls = 0;
   const fetcher = (async () => {

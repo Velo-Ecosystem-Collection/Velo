@@ -142,7 +142,9 @@ export async function claimGasExecution(
     }
   } catch (error) {
     if (error instanceof TestnetTransactionEnvelopeError) {
-      return { status: error.code };
+      return {
+        status: error.code === "preparation_mismatch" ? "invalid_request" : error.code,
+      };
     }
     return { status: "invalid_request" };
   }
@@ -448,7 +450,11 @@ export async function executeGasExecution(
     facts = deriveGasTransactionFacts(normalizedXdr);
     quote = quoteTestnetFeeBump(normalizedXdr);
   } catch (error) {
-    if (error instanceof TestnetTransactionEnvelopeError) return { status: error.code };
+    if (error instanceof TestnetTransactionEnvelopeError) {
+      return {
+        status: error.code === "preparation_mismatch" ? "invalid_request" : error.code,
+      };
+    }
     if (error instanceof TestnetFeeBumpError) return mapFeeBumpError(error);
     return { status: "invalid_internal_input" };
   }

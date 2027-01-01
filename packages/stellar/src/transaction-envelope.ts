@@ -5,6 +5,7 @@ import {
   Networks,
   Transaction,
   TransactionBuilder,
+  xdr,
 } from "@stellar/stellar-sdk";
 
 import {
@@ -18,6 +19,7 @@ export const TESTNET_TRANSACTION_ENVELOPE_ERROR_CODES = {
   invalidSignature: "invalid_signature",
   wrongNetwork: "wrong_network",
   unsupportedTransaction: "unsupported_transaction",
+  preparationMismatch: "preparation_mismatch",
 } as const;
 
 export type TestnetTransactionEnvelopeErrorCode =
@@ -31,6 +33,7 @@ const TESTNET_TRANSACTION_ENVELOPE_ERROR_MESSAGES: Record<
   invalid_signature: "Invalid transaction envelope signature",
   wrong_network: "Transaction envelope is signed for the wrong network",
   unsupported_transaction: "Unsupported transaction envelope",
+  preparation_mismatch: "Signed transaction does not match its preparation",
 };
 
 export class TestnetTransactionEnvelopeError extends Error {
@@ -49,6 +52,16 @@ export type TestnetSorobanTransactionFacts = Readonly<{
   innerMaxFeeStroops: bigint;
   targetContractIds: readonly [string];
   innerMaxTime?: number;
+}>;
+
+export type TestnetContractOpsExtensionPreparation = Readonly<{
+  sourceAddress: string;
+  preparedHash: string;
+}>;
+
+export type TestnetContractOpsExtensionEnvelopeFacts = Readonly<{
+  transactionHash: string;
+  sequence: string;
 }>;
 
 const MAX_SIGNED_INT64 = 2n ** 63n - 1n;
@@ -256,4 +269,76 @@ export function parseTestnetSorobanTransactionEnvelope(
     targetContractIds: Object.freeze([targetContractId] as const),
     ...(maxTime === undefined ? {} : { innerMaxTime: maxTime }),
   });
+}
+
+/** Validate a signed TTL extension against the source and hash saved with its preparation. */
+export function validateSignedTestnetContractOpsExtension(
+  transactionXdr: string,
+  preparation: TestnetContractOpsExtensionPreparation,
+): TestnetContractOpsExtensionEnvelopeFacts {
+  if (
+    typeof transactionXdr !== "string" ||
+    transactionXdr.length === 0 ||
+    new TextEncoder().encode(transactionXdr).byteLength >
+      TESTNET_TRANSACTION_ENVELOPE_MAX_XDR_BYTES ||
+    transactionXdr.trim() !== transactionXdr ||
+    !isCanonicalBase64(transactionXdr)
+  ) {
+    return reject("invalid_request");
+  }
+
+  let canonicalEnvelope: xdr.TransactionEnvelope;
+  try {
+    canonicalEnvelope = xdr.TransactionEnvelope.fromXDR(transactionXdr, "base64");
+  } catch {
+    return reject("invalid_request");
+  }
+  if (canonicalEnvelope.toXDR("base64") !== transactionXdr) {
+    return reject("invalid_request");
+  }
+  if (canonicalEnvelope.switch().name !== "envelopeTypeTx") {
+    return reject("unsupported_transaction");
+  }
+
+  let parsedEnvelope: Transaction | FeeBumpTransaction;
+  try {
+    parsedEnvelope = TransactionBuilder.fromXDR(transactionXdr, Networks.TESTNET);
+  } catch {
+    return reject("invalid_request");
+  }
+  if (parsedEnvelope instanceof FeeBumpTransaction || !(parsedEnvelope instanceof Transaction)) {
+    return reject("unsupported_transaction");
+  }
+
+  let expectedSource: string;
+  let expectedHash: string;
+  try {
+    expectedSource = assertValidPublicKey(preparation.sourceAddress);
+    expectedHash = assertValidTransactionHash(preparation.preparedHash);
+  } catch {
+    return reject("invalid_request");
+  }
+
+  if (
+    parsedEnvelope.operations.length !== 1 ||
+    parsedEnvelope.operations[0]?.type !== "extendFootprintTtl" ||
+    parsedEnvelope.operations[0]?.source !== undefined
+  ) {
+    return reject("unsupported_transaction");
+  }
+
+  const actualSource = sourceWallet(parsedEnvelope);
+  const actualHash = transactionHash(parsedEnvelope);
+  if (actualSource !== expectedSource || actualHash !== expectedHash) {
+    return reject("preparation_mismatch");
+  }
+
+  if (!hasValidSourceSignature(parsedEnvelope, actualSource)) {
+    if (hasValidPublicNetworkSignature(parsedEnvelope, actualSource)) {
+      return reject("wrong_network");
+    }
+    return reject("invalid_signature");
+  }
+
+  return Object.freeze({ transactionHash: actualHash, sequence: parsedEnvelope.sequence });
 }

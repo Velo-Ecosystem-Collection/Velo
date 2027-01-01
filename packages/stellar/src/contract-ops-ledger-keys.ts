@@ -14,7 +14,7 @@ export function deriveContractCodeKey(wasmHash: string): xdr.LedgerKey {
   }
 
   return xdr.LedgerKey.contractCode(
-    new xdr.LedgerKeyContractCode({ hash: Buffer.from(wasmHash, "hex") }),
+    new xdr.LedgerKeyContractCode({ hash: xdr.Hash.fromXDR(wasmHash, "hex") }),
   );
 }
 

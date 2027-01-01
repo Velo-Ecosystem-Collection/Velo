@@ -42,7 +42,7 @@ export function useWallet() {
     createPasskeyAccount: async () => undefined,
     selectPasskeyAccount: async () => undefined,
     disconnect: store.disconnect,
-    signTransaction: store.signTransaction,
+    signTransaction: (xdr: string) => store.signTransaction(xdr),
     signMessage: store.signMessage,
   };
 }
